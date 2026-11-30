@@ -98,8 +98,9 @@ flowchart LR
   defaults), `keyspec.rs` the spec grammar, `keyboard.rs` the
   focus-dependent disambiguation (text fields, wizard, modals).
 
-- **`config/`** — the one shared TOML file (`[tmail]` tables) next to
-  himalaya's `[accounts.*]` (which Tmail never rewrites). `parse_with_issues`
+- **`config/`** — tmail's own TOML file (`[tmail]` tables) beside
+  himalaya's config (`[accounts.*]`, which Tmail only extends through the
+  wizard); `--migrate` splits a legacy shared file. `parse_with_issues`
   collects all problems for reporting at startup; every config knob is in
   the README's tables. `write.rs` is the wizard's format-preserving
   account merge (ADR 0003 §3.6). `list_accounts` enumerates the

@@ -1047,8 +1047,31 @@ fn operation_failure(effect: &Effect, err: BackendError) -> Option<OperationFail
         BackendError::Command {
             program,
             code,
+            error_code,
             detail,
-        } => (*code, format!("`{program}` command failed: {detail}")),
+        } => (
+            *code,
+            match error_code {
+                Some(error_code) => {
+                    format!("`{program}` command failed ({error_code}): {detail}")
+                }
+                None => format!("`{program}` command failed: {detail}"),
+            },
+        ),
+        BackendError::Partial { error_code, detail } => {
+            let detail = match error_code {
+                Some(error_code) => format!("{error_code}: {detail}"),
+                None => detail.clone(),
+            };
+            return Some(OperationFailure {
+                code: None,
+                detail: sanitize(&detail),
+                // A partial write already changed what it could: retrying
+                // the whole batch would repeat the successful items.
+                retry: None,
+                ambiguous: false,
+            });
+        }
         BackendError::InvalidOutput(detail) | BackendError::InvalidRequest(detail) => {
             (None, detail.clone())
         }
@@ -1147,6 +1170,7 @@ mod tests {
         BackendError::Command {
             program: String::from("fake-himalaya"),
             code,
+            error_code: None,
             detail: detail.to_owned(),
         }
     }
@@ -1703,6 +1727,24 @@ mod tests {
     /// Ticket d5rf: a background preview must never occupy the permit an
     /// interactive operation is about to wait for. The reducer admits
     /// the configured preview window (ticket 49eq: the default budget 6
+    #[test]
+    fn a_partial_outcome_is_reported_without_a_retry() {
+        let (effect, _) = effect(OperationKind::Mail(MailOperation::LoadMailboxes));
+        let failure = operation_failure(
+            &effect,
+            BackendError::Partial {
+                error_code: Some(String::from("message-not-found")),
+                detail: String::from("env-2: message-not-found: Gone"),
+            },
+        )
+        .expect("a partial outcome is a failure");
+        assert!(failure.retry.is_none(), "a partial retry would repeat work");
+        assert!(!failure.ambiguous);
+        assert_eq!(failure.code, None);
+        assert!(failure.detail.contains("message-not-found"));
+        assert!(failure.detail.contains("env-2"));
+    }
+
     /// splits into 3 + 3 with the rolling window of 6) so before the
     /// fix a foreground `LoadPage` waited behind queue of decorative work.
     #[tokio::test]

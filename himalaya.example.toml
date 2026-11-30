@@ -1,0 +1,36 @@
+# Himalaya account example (goes in the Himalaya config, not in Tmail's)
+#
+# Tmail 1.0 reads accounts from the Himalaya CLI's own config layers:
+#   <platform config dir>/himalaya/config.toml
+#     (macOS ~/Library/Application Support, Windows %APPDATA%,
+#      Linux $XDG_CONFIG_HOME or ~/.config)
+#   ~/.config/himalaya/config.toml
+#   ~/.himalayarc
+#
+# Every existing layer is forwarded to the CLI as its own `-c` and
+# deep-merged, lowest precedence first (as Himalaya itself does). Put this
+# block in one of them, or point `[tmail].himalaya_config` in Tmail's
+# config at a single file. Himalaya 3 refuses unknown keys, so Tmail
+# settings must NOT live here — use Tmail's own config.example.toml.
+# Full reference: https://github.com/pimalaya/himalaya/blob/master/config.sample.toml
+
+[accounts.probe]
+email = "probe@tmail.local"
+display-name = "Tmail Probe"
+# Signature seeded into new, reply, and forward drafts. Tmail places it
+# after your text and before any quoted/forwarded source, introduced by
+# the RFC 3676 §4.3 delimiter line (see signature-delim below). The root
+# `signature` / `signature-delim` keys are the fallback when the account
+# sets neither.
+#signature = "Best,\nTmail"
+#signature-delim = "-- \n"
+
+[accounts.probe.maildir]
+root = "~/tmp/tmail-probe-maildir"
+
+[accounts.probe.mailbox.alias]
+inbox = "INBOX"
+sent = "Sent"
+drafts = "Drafts"
+trash = "Archive"
+archive = "Archive"

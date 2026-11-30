@@ -1,0 +1,66 @@
+{
+  "$defs": {
+    "ImapStatus": {
+      "description": "The status of a tagged completion, in its protocol spelling.",
+      "oneOf": [
+        {
+          "const": "OK",
+          "description": "The command completed.",
+          "type": "string"
+        },
+        {
+          "const": "NO",
+          "description": "The server refused the command.",
+          "type": "string"
+        },
+        {
+          "const": "BAD",
+          "description": "The server rejected the command as malformed or out of place.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/himalaya/v3/himalaya-imap-create.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "description": "The server accepted the command.",
+      "properties": {
+        "mailbox": {
+          "description": "The mailbox acted on, as it is after the command.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ImapStatus",
+          "description": "Always `OK`."
+        }
+      },
+      "required": [
+        "status",
+        "mailbox"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The server refused the command.",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/ImapStatus",
+          "description": "`NO` or `BAD`."
+        },
+        "text": {
+          "description": "The text of the completion.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "text"
+      ],
+      "type": "object"
+    }
+  ],
+  "description": "The completion an `imap` command prints.\n\nThe two alternatives are told apart by `text`, which only a refusal\ncarries.",
+  "title": "ImapOutcome"
+}

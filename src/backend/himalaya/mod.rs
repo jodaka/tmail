@@ -40,6 +40,63 @@ pub fn executable_available(program: &str) -> bool {
     crate::domain::paths::program_on_path_exists(program)
 }
 
+/// The major version `himalaya --version` reports, `None` when the probe
+/// cannot run or its output is not a version. The output is
+/// `himalaya v3.0.0 +features` (the `v` is optional).
+pub fn version_major(program: &str) -> Option<u32> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // A bounded probe: a broken binary that hangs on `--version` must not
+    // hang tmail startup. The output is a single short line, so reading
+    // the pipe after the child exits cannot block on a full buffer.
+    const PROBE_BUDGET: Duration = Duration::from_secs(2);
+    let mut child = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + PROBE_BUDGET;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut output = String::new();
+                child.stdout.take()?.read_to_string(&mut output).ok()?;
+                return parse_version_major(&output);
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Parse the major version out of a `--version` line. Kept pure so the
+/// startup gate is unit-testable without spawning anything.
+pub fn parse_version_major(text: &str) -> Option<u32> {
+    let token = text.split_whitespace().find(|token| {
+        let token = token.strip_prefix('v').unwrap_or(token);
+        token.starts_with(|c: char| c.is_ascii_digit())
+    })?;
+    let token = token.strip_prefix('v').unwrap_or(token);
+    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// The major version this Tmail build supports. Himalaya 3 broke the
+/// configuration format, the reader payload, the search grammar, and the
+/// failure semantics; 2.x is not supported side by side.
+pub const HIMALAYA_MAJOR: u32 = 3;
+
 /// The default executable for the Himalaya adapter (issue 5ab7): one
 /// constant instead of scattered literals, so `from_config`, the startup
 /// check, and the wizard's credential test all name the same program and
@@ -116,7 +173,7 @@ async fn test_account_mailbox_names(
     // the whole test still bounds a hung endpoint at 30 s.
     let deadline = tokio::time::Instant::now() + TEST_ACCOUNT_TIMEOUT;
 
-    let argv = command::mailbox_list_argv(Some(&path), Some(&draft.name), false);
+    let argv = command::mailbox_list_argv(std::slice::from_ref(&path), Some(&draft.name), false);
 
     // The timeout wraps the run: on `Elapsed` the run future is dropped,
     // which kills the child (`kill_on_drop`), and the temp file drops
@@ -128,6 +185,7 @@ async fn test_account_mailbox_names(
             .map_err(|_| BackendError::Command {
                 program: program.to_owned(),
                 code: None,
+                error_code: None,
                 detail: String::from(
                     "the connection test timed out after 30s (check the server settings)",
                 ),
@@ -152,7 +210,7 @@ async fn test_account_mailbox_names(
         deadline,
         process::run(
             program,
-            &command::imap_list_argv(Some(&path), Some(&draft.name)),
+            &command::imap_list_argv(std::slice::from_ref(&path), Some(&draft.name)),
             &cancellation,
         ),
     )
@@ -199,7 +257,7 @@ async fn ensure_mailbox_names(
     let deadline = tokio::time::Instant::now() + TEST_ACCOUNT_TIMEOUT;
 
     for name in names {
-        let argv = command::imap_create_argv(Some(&path), Some(&draft.name), name);
+        let argv = command::imap_create_argv(std::slice::from_ref(&path), Some(&draft.name), name);
         let run = process::run(program, &argv, &cancellation);
         match tokio::time::timeout_at(deadline, run).await {
             Ok(Ok(_)) => {}
@@ -218,7 +276,7 @@ async fn ensure_mailbox_names(
 
     // Only a folder the shared listing confirms becomes an alias: the
     // alias must point at an addressable mailbox.
-    let argv = command::mailbox_list_argv(Some(&path), Some(&draft.name), false);
+    let argv = command::mailbox_list_argv(std::slice::from_ref(&path), Some(&draft.name), false);
     let run = process::run(program, &argv, &cancellation);
     let output =
         tokio::time::timeout_at(deadline, run)
@@ -226,6 +284,7 @@ async fn ensure_mailbox_names(
             .map_err(|_| BackendError::Command {
                 program: program.to_owned(),
                 code: None,
+                error_code: None,
                 detail: String::from("the mailbox verification timed out after 30s"),
             })??;
     let listing: dto::MailboxesDto = process::decode_on_pool(output).await?;
@@ -288,9 +347,9 @@ pub struct HimalayaCliBackend {
     /// Executable name or path; overridable so contract tests can point at
     /// a fake himalaya.
     program: String,
-    /// Forwarded as `-c` when known (one shared config file, ADR 0001
-    /// finding 13).
-    config_path: Option<PathBuf>,
+    /// Forwarded as one `-c` per layer, in precedence order (Himalaya 3
+    /// deep-merges the files it is given, ADR 0001 finding 13).
+    config_paths: Vec<PathBuf>,
     /// Forwarded as `-a` when configured.
     account: Option<String>,
     /// `[accounts.<account>.mailbox.alias]` entries used to resolve mailbox
@@ -354,7 +413,7 @@ impl HimalayaCliBackend {
         let journal = DraftJournal::open_default(account.as_deref());
         Self {
             program: program.into(),
-            config_path,
+            config_paths: config_path.into_iter().collect(),
             account,
             aliases,
             mailboxes: Arc::new(RwLock::new(None)),
@@ -387,15 +446,24 @@ impl HimalayaCliBackend {
     pub fn from_config(config: &Config) -> Self {
         Self::new(
             PROGRAM,
-            config.path.clone(),
+            None,
             config.account.clone(),
             config.aliases.clone(),
         )
+        .with_config_paths(config.himalaya_paths.clone())
         .with_account_identity(
             config.account_email.clone(),
             config.account_display_name.clone(),
         )
         .with_downloads_dir(config.downloads_dir.clone())
+    }
+
+    /// Replace the forwarded configuration layers (lowest precedence
+    /// first). `from_config` uses it for the split config; tests can point
+    /// the backend at several stub files.
+    pub fn with_config_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.config_paths = paths;
+        self
     }
 
     /// Set the configured account identity (`From` of drafts).
@@ -432,10 +500,9 @@ impl HimalayaCliBackend {
     }
 
     /// The shared envelope page fetch: `envelope list` when `query` is
-    /// `None`, `envelope search` when it carries the DSL (the output shape
-    /// matches on himalaya 2.1.0, so the same envelope mapping applies; the
-    /// search backend provides no total, so the page degrades to
-    /// next-availability — plan §16).
+    /// `None`, `envelope search` when it carries the query. Both print the
+    /// same listing shape in Himalaya 3 (search leaves `total` null), so
+    /// the same envelope mapping applies — plan §16.
     async fn fetch_page(
         &self,
         ctx: &RequestContext,
@@ -446,16 +513,19 @@ impl HimalayaCliBackend {
     ) -> BackendResult<Page<MessageSummary>> {
         let (aligned, page_number) = Self::page_alignment(offset, limit)?;
         let argv = match query {
-            Some(query) => command::envelope_search_argv(
-                self.config_path.as_deref(),
-                self.account.as_deref(),
-                &mailbox_id.0,
-                query,
-                page_number,
-                limit,
-            ),
+            Some(query) => {
+                let query = command::normalize_search_query(query);
+                command::envelope_search_argv(
+                    &self.config_paths,
+                    self.account.as_deref(),
+                    &mailbox_id.0,
+                    &query,
+                    page_number,
+                    limit,
+                )
+            }
             None => command::envelope_list_argv(
-                self.config_path.as_deref(),
+                &self.config_paths,
                 self.account.as_deref(),
                 &mailbox_id.0,
                 page_number,
@@ -463,8 +533,9 @@ impl HimalayaCliBackend {
             ),
         };
         let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-        let dto: dto::EnvelopesDto = process::decode_on_pool(output).await?;
-        Ok(map::envelopes(dto, mailbox_id, aligned, limit))
+        let partial = process::decode_partial_on_pool::<dto::EnvelopesDto>(output).await?;
+        log_item_errors("envelope page", &partial.errors);
+        Ok(map::envelopes(partial.value, mailbox_id, aligned, limit))
     }
 
     /// The shared CLI identity (program, config, account) for callers that
@@ -472,7 +543,7 @@ impl HimalayaCliBackend {
     fn cli(&self) -> Cli {
         Cli {
             program: self.program.clone(),
-            config: self.config_path.clone(),
+            configs: self.config_paths.clone(),
             account: self.account.clone(),
         }
     }
@@ -482,11 +553,11 @@ impl HimalayaCliBackend {
 impl MailBackend for HimalayaCliBackend {
     async fn list_mailboxes(&self, ctx: RequestContext) -> BackendResult<Vec<Mailbox>> {
         tracing::debug!(operation = %ctx.operation, "list_mailboxes");
-        let argv =
-            command::mailbox_list_argv(self.config_path.as_deref(), self.account.as_deref(), true);
+        let argv = command::mailbox_list_argv(&self.config_paths, self.account.as_deref(), true);
         let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-        let dto: dto::MailboxesDto = process::decode_on_pool(output).await?;
-        let mailboxes = map::mailboxes(dto, &self.aliases);
+        let partial = process::decode_partial_on_pool::<dto::MailboxesDto>(output).await?;
+        log_item_errors("mailbox list", &partial.errors);
+        let mailboxes = map::mailboxes(partial.value, &self.aliases);
         // Remember the listing so archive/trash resolution works even when
         // the semantic operation runs long after the sidebar loaded.
         if let Ok(mut cache) = self.mailboxes.write() {
@@ -512,7 +583,7 @@ impl MailBackend for HimalayaCliBackend {
     ) -> BackendResult<Message> {
         tracing::debug!(operation = %ctx.operation, mailbox = %locator.mailbox.0, "get_message");
         let argv = command::message_read_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             &locator.mailbox.0,
             &locator.id.0,
@@ -522,10 +593,10 @@ impl MailBackend for HimalayaCliBackend {
         Ok(map::message(dto, locator))
     }
 
-    /// `envelope search` with the query passed through unchanged (Phase 9).
-    /// The output shape matches `envelope list` (verified on himalaya
-    /// 2.1.0), so the same envelope mapping applies; the backend provides
-    /// no total, so the page degrades to next-availability (plan §16).
+    /// `envelope search` with the normalized query (Phase 9). The output
+    /// shape matches `envelope list`, so the same envelope mapping applies;
+    /// the search backend provides no total, so the page degrades to
+    /// next-availability (plan §16).
     async fn search_messages(
         &self,
         ctx: RequestContext,
@@ -570,10 +641,11 @@ impl MailBackend for HimalayaCliBackend {
     ) -> BackendResult<()> {
         tracing::debug!(operation = %ctx.operation, read, count = locators.len(), "set_read_bulk");
         let groups = grouped_mailbox_ids(&locators);
+        let mut errors = Vec::new();
         for (mailbox, ids) in groups {
             let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             let argv = command::flag_argv(
-                self.config_path.as_deref(),
+                &self.config_paths,
                 self.account.as_deref(),
                 read,
                 &mailbox,
@@ -581,9 +653,14 @@ impl MailBackend for HimalayaCliBackend {
                 &id_refs,
             );
             let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-            process::decode_on_pool::<serde_json::Value>(output).await?;
+            let partial = process::decode_partial_on_pool::<serde_json::Value>(output).await?;
+            errors.extend(partial.errors);
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(item_failure(&self.program, &errors))
+        }
     }
 
     async fn set_starred(
@@ -609,13 +686,16 @@ impl MailBackend for HimalayaCliBackend {
         // `message delete` is trash-first on the himalaya side (ADR 0001
         // finding 5); no Tmail-side target resolution needed.
         let argv = command::message_delete_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             &locator.mailbox.0,
             [locator.id.0.as_str()].as_slice(),
         );
         let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-        process::decode_on_pool::<serde_json::Value>(output).await?;
+        let partial = process::decode_partial_on_pool::<serde_json::Value>(output).await?;
+        if !partial.errors.is_empty() {
+            return Err(item_failure(&self.program, &partial.errors));
+        }
         Ok(())
     }
 
@@ -633,18 +713,24 @@ impl MailBackend for HimalayaCliBackend {
         let target = self
             .verified_role_target(MailboxRole::Archive, "archive")
             .map_err(BackendError::InvalidRequest)?;
+        let mut errors = Vec::new();
         for (mailbox, ids) in grouped_mailbox_ids(&locators) {
             let argv = command::message_move_argv(
-                self.config_path.as_deref(),
+                &self.config_paths,
                 self.account.as_deref(),
                 &mailbox,
                 &target,
                 &ids.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-            process::decode_on_pool::<serde_json::Value>(output).await?;
+            let partial = process::decode_partial_on_pool::<serde_json::Value>(output).await?;
+            errors.extend(partial.errors);
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(item_failure(&self.program, &errors))
+        }
     }
 
     /// Batched trash (ticket j9bq): one trash-first `message delete`
@@ -655,17 +741,23 @@ impl MailBackend for HimalayaCliBackend {
         locators: Vec<MessageLocator>,
     ) -> BackendResult<()> {
         tracing::debug!(operation = %ctx.operation, count = locators.len(), "trash_bulk");
+        let mut errors = Vec::new();
         for (mailbox, ids) in grouped_mailbox_ids(&locators) {
             let argv = command::message_delete_argv(
-                self.config_path.as_deref(),
+                &self.config_paths,
                 self.account.as_deref(),
                 &mailbox,
                 &ids.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-            process::decode_on_pool::<serde_json::Value>(output).await?;
+            let partial = process::decode_partial_on_pool::<serde_json::Value>(output).await?;
+            errors.extend(partial.errors);
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(item_failure(&self.program, &errors))
+        }
     }
 
     async fn save_draft(
@@ -703,7 +795,7 @@ impl MailBackend for HimalayaCliBackend {
             .verified_role_target(MailboxRole::Drafts, "drafts")
             .map_err(BackendError::InvalidRequest)?;
         let argv = command::message_add_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             &drafts,
             "draft",
@@ -885,18 +977,17 @@ impl MailBackend for HimalayaCliBackend {
         // 2. Deliver through a stdin contract (ADR 0001 decision 2, plan
         //    §11: "Pipe serialized mail to stdin when required"). With Bcc
         //    recipients the envelope must not be derived from the message
-        //    headers — on himalaya 2.1.x the derivation reads the Bcc
-        //    header we deliberately left off, so the headerless payload
-        //    would drop those recipients. `smtp send` takes the full
-        //    envelope as argv instead (ticket kws6); Bcc-less mail keeps
-        //    the plain `message send` contract.
+        //    headers — the payload deliberately omits the Bcc header, so
+        //    a header-derived envelope would drop those recipients.
+        //    `smtp send` takes the full envelope as argv instead (ticket
+        //    kws6); Bcc-less mail keeps the plain `message send` contract.
         // `smtp send` never saves a Sent copy — only `message send` honors
         // `message.send.save-copy` — so the Bcc route stores its own copy
         // after delivery (review.md finding 1). The bytes stay owned here
         // (the child gets the payload move-in via a clone) for that append.
         let bcc_route = !message.bcc.is_empty();
         let argv = if !bcc_route {
-            command::message_send_argv(self.config_path.as_deref(), self.account.as_deref())
+            command::message_send_argv(&self.config_paths, self.account.as_deref())
         } else {
             // `serialize_outbound` just refused to run without an identity,
             // so the sender address exists by the time the envelope is
@@ -906,7 +997,7 @@ impl MailBackend for HimalayaCliBackend {
                 .as_deref()
                 .expect("identity-less sends are refused during serialization");
             command::smtp_send_argv(
-                self.config_path.as_deref(),
+                &self.config_paths,
                 self.account.as_deref(),
                 mail_from,
                 message
@@ -999,7 +1090,7 @@ impl MailBackend for HimalayaCliBackend {
         })
         .await?;
         let argv = command::attachment_download_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             &request.locator.mailbox.0,
             &request.locator.id.0,
@@ -1087,7 +1178,7 @@ impl HimalayaCliBackend {
             }
         };
         let argv = command::message_add_copy_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             &sent_mailbox,
         );
@@ -1109,9 +1200,18 @@ impl HimalayaCliBackend {
                 let (code, detail) = match &err {
                     BackendError::Command {
                         code,
+                        error_code,
                         detail,
                         program,
-                    } => (*code, format!("`{program}` command failed: {detail}")),
+                    } => (
+                        *code,
+                        match error_code {
+                            Some(error_code) => {
+                                format!("`{program}` command failed ({error_code}): {detail}")
+                            }
+                            None => format!("`{program}` command failed: {detail}"),
+                        },
+                    ),
                     other => (None, other.to_string()),
                 };
                 SendOutcome::SentButCopyFailed {
@@ -1132,7 +1232,7 @@ impl HimalayaCliBackend {
         add: bool,
     ) -> BackendResult<()> {
         let argv = command::flag_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             add,
             &locator.mailbox.0,
@@ -1140,7 +1240,11 @@ impl HimalayaCliBackend {
             &[&locator.id.0],
         );
         let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-        process::decode_on_pool::<serde_json::Value>(output).await?;
+        let partial = process::decode_partial_on_pool::<serde_json::Value>(output).await?;
+        // One id asked, one id failed: the whole operation failed.
+        if !partial.errors.is_empty() {
+            return Err(item_failure(&self.program, &partial.errors));
+        }
         Ok(())
     }
 
@@ -1152,14 +1256,17 @@ impl HimalayaCliBackend {
         target: &str,
     ) -> BackendResult<()> {
         let argv = command::message_move_argv(
-            self.config_path.as_deref(),
+            &self.config_paths,
             self.account.as_deref(),
             &locator.mailbox.0,
             target,
             [locator.id.0.as_str()].as_slice(),
         );
         let output = process::run(&self.program, &argv, &ctx.cancellation).await?;
-        process::decode_on_pool::<serde_json::Value>(output).await?;
+        let partial = process::decode_partial_on_pool::<serde_json::Value>(output).await?;
+        if !partial.errors.is_empty() {
+            return Err(item_failure(&self.program, &partial.errors));
+        }
         Ok(())
     }
 
@@ -1394,10 +1501,10 @@ impl HimalayaCliBackend {
             ));
         // Visible recipients reach the wire as headers; blind ones never
         // do (ticket kws6): the transmitted bytes are only ever delivered
-        // to the envelope recipients, and on himalaya 2.1.x the io-smtp
-        // path would otherwise transmit the `Bcc` header to every
-        // To/Cc recipient. The envelope that still covers Bcc comes from
-        // the explicit `smtp send` argv (see [`Self::send_message`]).
+        // to the envelope recipients, and a header-derived envelope would
+        // otherwise disclose the `Bcc` header to every To/Cc recipient.
+        // The envelope that still covers Bcc comes from the explicit
+        // `smtp send` argv (see [`Self::send_message`]).
         // Draft copies (`serialize_draft`) keep the header so the
         // composer sees the original blind recipients on reopen.
         for (field, addresses) in [("To", &message.to), ("Cc", &message.cc)] {
@@ -1927,16 +2034,148 @@ fn send_outcome_from_error(program: &str, err: &BackendError) -> Option<SendOutc
 /// Cancellation never reaches here: the process layer reports it as
 /// [`BackendError::Cancelled`] before a classification exists.
 fn classify_send(output: process::ChildOutput) -> SendOutcome {
-    if output.code == Some(0) {
+    let code = output.code;
+    let receipt = send_receipt(&output.stdout);
+    let detail = process::error_detail(&output);
+
+    if code == Some(0) {
+        // A sync engine's queued send is accepted but not delivered yet;
+        // claiming "sent" would be a lie, and retrying enqueues a second
+        // copy, so the honest outcome is the ambiguous one.
+        if receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.queued == Some(true) && receipt.sent != Some(true))
+        {
+            return SendOutcome::Unknown {
+                code,
+                detail: String::from(
+                    "the message was queued for sending; delivery is not confirmed yet",
+                ),
+            };
+        }
         return SendOutcome::Sent;
     }
-    let code = output.code;
-    let detail = process::error_detail(&output);
+
+    // A refused command line transmitted nothing.
+    if code == Some(2) {
+        return SendOutcome::FailedBeforeDelivery { code, detail };
+    }
+
+    if let Some(receipt) = &receipt {
+        // Exit 3 after a send: the message went out, the copy or a flag
+        // failed. Never invite a retry as if nothing was delivered.
+        if receipt.sent == Some(true) {
+            return SendOutcome::SentButCopyFailed {
+                code,
+                detail: receipt_errors(receipt).unwrap_or(detail),
+            };
+        }
+        if receipt.queued == Some(true) {
+            return SendOutcome::Unknown {
+                code,
+                detail: String::from(
+                    "the message was queued for sending; delivery is not confirmed yet",
+                ),
+            };
+        }
+        // Nothing sent, and the receipt names why: retrying is safe.
+        if let Some(detail) = receipt_errors(receipt) {
+            return SendOutcome::FailedBeforeDelivery { code, detail };
+        }
+    }
+
+    // Exit 3 with a refusal: the server answered before accepting the
+    // message (recipient/permission/quota/rate limits, usage errors).
+    if code == Some(3)
+        && let Some(error_code) = process::error_code_from_stdout_json(&output.stdout)
+        && is_pre_delivery_error_code(&error_code)
+    {
+        return SendOutcome::FailedBeforeDelivery { code, detail };
+    }
+
     if pre_delivery_failure(&detail) {
         SendOutcome::FailedBeforeDelivery { code, detail }
     } else {
         SendOutcome::Unknown { code, detail }
     }
+}
+
+/// The `message add|send` receipt (Himalaya 3): `sent`/`queued` and the
+/// per-item errors a partial outcome reports.
+#[derive(Debug, Default, serde::Deserialize)]
+struct SendReceipt {
+    #[serde(default)]
+    sent: Option<bool>,
+    #[serde(default)]
+    queued: Option<bool>,
+    #[serde(default)]
+    errors: Vec<dto::ItemErrorDto>,
+}
+
+/// Parse a receipt from stdout, `None` when the payload is an error object
+/// rather than a receipt.
+fn send_receipt(stdout: &[u8]) -> Option<SendReceipt> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    // A receipt is the object carrying `sent` or `queued`; an error object
+    // (and its `code`/`error` keys) is not one.
+    if value.get("sent").is_none() && value.get("queued").is_none() {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// The receipt's item errors as one line, `None` when there are none.
+fn receipt_errors(receipt: &SendReceipt) -> Option<String> {
+    (!receipt.errors.is_empty()).then(|| {
+        receipt
+            .errors
+            .iter()
+            .map(dto::ItemErrorDto::summary)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+/// Log the per-item failures a partial v3 outcome reports, without
+/// failing the operation: the page or the other items stand, and the
+/// modal is reserved for whole-operation failures.
+fn log_item_errors(operation: &str, errors: &[dto::ItemErrorDto]) {
+    for error in errors {
+        tracing::warn!(operation, detail = %error.summary(), "himalaya item failed");
+    }
+}
+
+/// A failed item of a one-item operation: the user asked for exactly that
+/// message, so the UI must hear about it (a bulk operation logs its
+/// partial failures instead, since the other items succeeded).
+fn item_failure(_program: &str, errors: &[dto::ItemErrorDto]) -> BackendError {
+    BackendError::Partial {
+        error_code: errors.iter().find_map(|error| error.code.clone()),
+        detail: errors
+            .iter()
+            .map(dto::ItemErrorDto::summary)
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+/// Whether a stable error code names a failure that happened before the
+/// message was accepted for delivery. The names come from Himalaya 3's
+/// `himalaya-error` schema.
+fn is_pre_delivery_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "recipient-refused"
+            | "permission-denied"
+            | "quota-exceeded"
+            | "rate-limited"
+            | "message-not-found"
+            | "capability-missing"
+            | "usage-invalid"
+            | "stdin-taken"
+            | "attachment-too-large"
+            | "attachment-invalid"
+    )
 }
 
 /// Whether a send diagnostic clearly marks a failure *before* the SMTP
@@ -2092,7 +2331,7 @@ async fn list_envelope_ids_with_message_id(
             return matched;
         }
         let argv = command::envelope_list_argv(
-            cli.config.as_deref(),
+            &cli.configs,
             cli.account.as_deref(),
             mailbox,
             page_number,
@@ -2157,7 +2396,7 @@ fn grouped_mailbox_ids(locators: &[MessageLocator]) -> Vec<(String, Vec<String>)
 /// calls stay under clippy's argument budget and read as one unit.
 struct Cli {
     program: String,
-    config: Option<PathBuf>,
+    configs: Vec<PathBuf>,
     account: Option<String>,
 }
 
@@ -2175,7 +2414,7 @@ async fn run_two_phase_delete(
     cancellation: &tokio_util::sync::CancellationToken,
 ) {
     let argv = command::message_delete_argv(
-        cli.config.as_deref(),
+        &cli.configs,
         cli.account.as_deref(),
         mailbox,
         [id].as_slice(),
@@ -2209,7 +2448,7 @@ async fn run_two_phase_delete(
     let ids = list_envelope_ids_with_message_id(cli, trash, &bare, cancellation).await;
     for id in ids {
         let argv = command::message_delete_argv(
-            cli.config.as_deref(),
+            &cli.configs,
             cli.account.as_deref(),
             trash,
             [id.as_str()].as_slice(),
@@ -2994,6 +3233,91 @@ mod send_tests {
     }
 
     #[test]
+    fn exit_three_after_delivery_is_sent_but_copy_failed() {
+        let outcome = classify_send(output(
+            Some(3),
+            r#"{"id":"sent-1","saved":false,"sent":true,"queued":false,
+                "errors":[{"id":null,"code":"mailbox-not-found","error":"The Sent mailbox does not exist"}]}"#,
+            "",
+        ));
+        assert_eq!(
+            outcome,
+            SendOutcome::SentButCopyFailed {
+                code: Some(3),
+                detail: String::from("mailbox-not-found: The Sent mailbox does not exist"),
+            }
+        );
+        assert!(outcome.is_ambiguous(), "the message did go out");
+    }
+
+    #[test]
+    fn exit_three_without_delivery_is_safe_to_retry() {
+        let outcome = classify_send(output(
+            Some(3),
+            r#"{"id":null,"saved":false,"sent":false,"queued":false,
+                "errors":[{"id":null,"code":"recipient-refused","error":"User unknown"}]}"#,
+            "",
+        ));
+        assert_eq!(
+            outcome,
+            SendOutcome::FailedBeforeDelivery {
+                code: Some(3),
+                detail: String::from("recipient-refused: User unknown"),
+            }
+        );
+        assert!(!outcome.is_ambiguous());
+    }
+
+    #[test]
+    fn exit_two_is_a_refused_command_line_and_safe_to_retry() {
+        let outcome = classify_send(output(
+            Some(2),
+            r#"{"code":"usage-invalid","error":"unexpected argument '-f' found"}"#,
+            "",
+        ));
+        assert_eq!(
+            outcome,
+            SendOutcome::FailedBeforeDelivery {
+                code: Some(2),
+                detail: String::from("usage-invalid: unexpected argument '-f' found"),
+            }
+        );
+    }
+
+    #[test]
+    fn a_recipient_refusal_is_pre_delivery() {
+        // `smtp send` prints `{"refusals": [...]}` (Himalaya 3 documents a
+        // refused recipient as reaching nobody).
+        let outcome = classify_send(output(
+            Some(3),
+            r#"{"refusals":[{"status":550,"code":"recipient-refused","message":"No such user"}]}"#,
+            "",
+        ));
+        assert_eq!(
+            outcome,
+            SendOutcome::FailedBeforeDelivery {
+                code: Some(3),
+                detail: String::from("recipient-refused: No such user"),
+            }
+        );
+    }
+
+    #[test]
+    fn a_queued_send_is_ambiguous_not_sent() {
+        let outcome = classify_send(output(
+            Some(0),
+            r#"{"id":null,"saved":true,"sent":false,"queued":true,"errors":[]}"#,
+            "",
+        ));
+        assert!(
+            matches!(outcome, SendOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(outcome.is_ambiguous());
+        assert!(outcome.detail().contains("queued"));
+    }
+
+    #[test]
     fn data_phase_errors_are_unknown() {
         // Probe-verified AMBIGUOUS: the sink received the payload.
         let outcome = classify_send(output(
@@ -3017,9 +3341,12 @@ mod send_tests {
         assert!(matches!(outcome, SendOutcome::Unknown { .. }));
         assert!(outcome.is_ambiguous());
         // No stdout JSON at all falls back to stderr, then the generic note.
-        let outcome = classify_send(output(Some(2), "", "killed by signal?"));
+        let outcome = classify_send(output(Some(1), "", "killed by signal?"));
         assert!(matches!(outcome, SendOutcome::Unknown { .. }));
         assert_eq!(outcome.detail(), "killed by signal?");
+        // An exit 2 is a refused command line: nothing was transmitted.
+        let outcome = classify_send(output(Some(2), "", "usage: ..."));
+        assert!(matches!(outcome, SendOutcome::FailedBeforeDelivery { .. }));
     }
 
     /// Ticket frmm: the 30 s budget kill can land while the SMTP
@@ -3197,5 +3524,77 @@ mod stray_sweep_tests {
             None,
             "keep=None sweeps delete every copy"
         );
+    }
+}
+
+#[cfg(test)]
+mod config_path_tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// The split config has two paths; the child process must only ever
+    /// see the Himalaya one (Himalaya 3 refuses the `[tmail]` table).
+    #[test]
+    fn the_forwarded_config_is_the_himalaya_file_not_tmails() {
+        let config = Config {
+            path: Some(PathBuf::from("/cfg/himalaya.toml")),
+            himalaya_paths: vec![
+                PathBuf::from("/cfg/base.toml"),
+                PathBuf::from("/cfg/himalaya.toml"),
+            ],
+            tmail_path: Some(PathBuf::from("/cfg/tmail.toml")),
+            ..Config::default()
+        };
+        let backend = HimalayaCliBackend::from_config(&config);
+        assert_eq!(
+            backend.config_paths.as_slice(),
+            &[
+                PathBuf::from("/cfg/base.toml"),
+                PathBuf::from("/cfg/himalaya.toml")
+            ],
+            "every Himilaya layer is forwarded; tmail's file never is"
+        );
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_major_version_from_the_cli_line() {
+        // The real v3.0.0 line.
+        assert_eq!(
+            parse_version_major(
+                "himalaya v3.0.0 +gmail +imap +jmap +maildir +mbox +msgraph +pimdir +rustls-ring +sieve +smtp +vendored"
+            ),
+            Some(3)
+        );
+        assert_eq!(parse_version_major("himalaya 2.2.1"), Some(2));
+        assert_eq!(parse_version_major("himalaya v4.0.0"), Some(4));
+        assert_eq!(parse_version_major("no version here"), None);
+        assert_eq!(parse_version_major(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_version_probe_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = dir.path().join("himalaya");
+        std::fs::write(&program, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(version_major(program.to_str().unwrap()), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "the probe killed the hung child"
+        );
+    }
+
+    #[test]
+    fn the_supported_major_is_three() {
+        assert_eq!(HIMALAYA_MAJOR, 3);
     }
 }

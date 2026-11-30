@@ -218,7 +218,8 @@ impl FakeHimalaya {
         drop(file);
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("make fake executable");
-        fs::write(&config, "[tmail]\naccount = \"probe\"\n").expect("write stub config");
+        fs::write(&config, "[accounts.probe]\nemail = \"probe@tmail.local\"\n")
+            .expect("write stub config");
 
         Self {
             program,
@@ -364,13 +365,13 @@ if [ "$SUB" = "imap" ]; then
     ok)
       # The shared least-common-denominator shape: names, no SPECIAL-USE
       # attributes (a server that never advertises RFC 6154).
-      printf '%s' '{"mailboxes":[{"name":"INBOX","delimiter":"/","attributes":["\\HasNoChildren"]},{"name":"Archive","delimiter":"/","attributes":["\\HasNoChildren"]},{"name":"Sent","delimiter":"/","attributes":["\\HasNoChildren"]}]}'
+      printf '%s' '{"status":"OK","mailboxes":[{"name":"INBOX","delimiter":"/","attributes":["\\HasNoChildren"]},{"name":"Archive","delimiter":"/","attributes":["\\HasNoChildren"]},{"name":"Sent","delimiter":"/","attributes":["\\HasNoChildren"]}]}'
       ;;
     special)
       # Localized special folders carrying their RFC 6154 attributes —
       # the failure class from the report (issue m0wh): no name
       # candidate list can match these, only the server's own word can.
-      printf '%s' '{"mailboxes":[{"name":"INBOX","delimiter":"/","attributes":["\\HasNoChildren"]},{"name":"Odstraněné","delimiter":"/","attributes":["\\HasNoChildren","\\Trash"]},{"name":"Koncepty","delimiter":"/","attributes":["\\HasNoChildren","\\Drafts"]},{"name":"Odeslané","delimiter":"/","attributes":["\\HasNoChildren","\\Sent"]}]}'
+      printf '%s' '{"status":"OK","mailboxes":[{"name":"INBOX","delimiter":"/","attributes":["\\HasNoChildren"]},{"name":"Odstraněné","delimiter":"/","attributes":["\\HasNoChildren","\\Trash"]},{"name":"Koncepty","delimiter":"/","attributes":["\\HasNoChildren","\\Drafts"]},{"name":"Odeslané","delimiter":"/","attributes":["\\HasNoChildren","\\Sent"]}]}'
       ;;
     error-json)
       printf '%s' '{"error":"no imap backend","sources":["config"]}'
@@ -427,10 +428,14 @@ fi
 if [ "$SUB" = "envelope" ]; then
   case "@ENVELOPE_MODE@" in
     ok)
-      printf '%s' '{"envelopes":[{"id":"env-1","message-id":"1@tmail.local","in-reply-to":[],"flags":[{"raw":"\\Flagged","iana":"flagged"}],"subject":"Welcome","from":[{"name":"Ada","email":"ada@example.org"}],"to":[{"name":null,"email":"probe@tmail.local"}],"date":"2026-09-02T10:03:40+03:00","size":319,"has-attachment":false},{"id":"env-2","flags":[{"raw":"\\Seen","iana":"seen"}],"subject":"Plain","from":[{"name":null,"email":"bob@example.org"}],"date":"2026-09-02T10:03:40+03:00"},{"id":"env-3","flags":[],"subject":"Grüße 🎉","from":[],"date":null}]}'
+      printf '%s' '{"envelopes":[{"id":"env-1","messageId":"1@tmail.local","inReplyTo":[],"flags":[{"raw":"\\Flagged","iana":"flagged"}],"subject":"Welcome","from":[{"name":"Ada","email":"ada@example.org"}],"to":[{"name":null,"email":"probe@tmail.local"}],"date":"2026-09-02T10:03:40+03:00","size":319,"hasAttachment":false},{"id":"env-2","messageId":null,"inReplyTo":[],"flags":[{"raw":"\\Seen","iana":"seen"}],"subject":"Plain","from":[{"name":null,"email":"bob@example.org"}],"to":[],"date":"2026-09-02T10:03:40+03:00","size":100,"hasAttachment":false},{"id":"env-3","messageId":null,"inReplyTo":[],"flags":[],"subject":"Grüße 🎉","from":[],"to":[],"date":null,"size":null,"hasAttachment":false}],"nextPage":null,"total":3,"errors":[]}'
       ;;
     empty)
-      printf '%s' '{"envelopes":[]}'
+      printf '%s' '{"envelopes":[],"nextPage":null,"total":0,"errors":[]}'
+      ;;
+    partial-exit3)
+      printf '%s' '{"envelopes":[{"id":"env-1","messageId":"1@tmail.local","inReplyTo":[],"flags":[],"subject":"Kept","from":[],"to":[],"date":null,"size":null,"hasAttachment":false}],"nextPage":null,"total":2,"errors":[{"id":"env-2","code":"message-unreadable","error":"No header"}]}'
+      exit 3
       ;;
     partial)
       printf '%s' '{"envelopes":[{"id":"only-id"}]}'
@@ -453,7 +458,7 @@ if [ "$SUB" = "envelope" ]; then
       # One stale draft copy whose Message-ID matches the contract tests'
       # draft snapshot (<123.draft@tmail.local>), as reconciliation sweeps
       # must find it.
-      printf '%s' '{"envelopes":[{"id":"stray-1","message-id":"123.draft@tmail.local","in-reply-to":[],"flags":[{"raw":"\\Draft","iana":"draft"}],"subject":"stale","from":[],"date":null}]}'
+      printf '%s' '{"envelopes":[{"id":"stray-1","messageId":"123.draft@tmail.local","inReplyTo":[],"flags":[{"raw":"\\Draft","iana":"draft"}],"subject":"stale","from":[],"to":[],"date":null,"size":null,"hasAttachment":false}],"nextPage":null,"total":1,"errors":[]}'
       ;;
     signal)
       # Die by signal (SIGKILL): the wait status carries no exit code, so
@@ -482,13 +487,25 @@ if [ "$SUB" = "message" ] || [ "$SUB" = "smtp" ]; then
     # (ticket kws6): both print the same JSON surface.
     case "@SEND_MODE@" in
       ok)
-        printf '%s' '{"message":"Message successfully sent"}'
+        printf '%s' '{"id":"sent-1","saved":false,"sent":true,"queued":false,"errors":[]}'
         ;;
       ambiguous)
         # Probe-verified ambiguous failure: payload was transmitted, then
         # the connection died during DATA.
         printf '%s' '{"error":"SMTP DATA failed: Reached unexpected EOF"}'
         exit 1
+        ;;
+      sent-copy-failed)
+        # Delivered, but the Sent copy failed: exit 3 with sent:true.
+        printf '%s' '{"id":"sent-1","saved":false,"sent":true,"queued":false,"errors":[{"id":null,"code":"mailbox-not-found","error":"No Sent mailbox"}]}'
+        exit 3
+        ;;
+      queued)
+        printf '%s' '{"id":null,"saved":true,"sent":false,"queued":true,"errors":[]}'
+        ;;
+      refused)
+        printf '%s' '{"refusals":[{"status":550,"code":"recipient-refused","message":"No such user"}]}'
+        exit 3
         ;;
       predelivery)
         printf '%s' '{"error":"connect 127.0.0.1:3425: connection refused"}'
@@ -513,17 +530,17 @@ if [ "$SUB" = "message" ] || [ "$SUB" = "smtp" ]; then
     ok)
       case "$OP" in
         read)
-          printf '%s' '{"parts":[{"headers":[{"name":"subject","value":{"Text":"Contract test"}},{"name":"from","value":{"Address":{"List":[{"name":"Ada","address":"ada@example.org"}]}}},{"name":"to","value":{"Address":{"List":[{"name":null,"address":"probe@tmail.local"}]}}},{"name":"message_id","value":{"Text":"1@tmail.local"}},{"name":"date","value":{"DateTime":{"year":2026,"month":9,"day":2,"hour":10,"minute":3,"second":40,"tz_before_gmt":false,"tz_hour":3,"tz_minute":0}}}],"body":{"Text":"Hello from the fake.\n"}},{"headers":[{"name":"content-type","value":{"ContentType":{"c_type":"application","c_subtype":"pdf","attributes":[{"name":"name","value":"fake.pdf"}]}}}],"body":{"Binary":[1,2,3]}}],"text_body":[0],"html_body":[],"attachments":[1]}'
+          printf '%s' '{"id":"env-1","messageId":"1@tmail.local","inReplyTo":[],"flags":[],"subject":"Contract test","from":[{"name":"Ada","email":"ada@example.org"}],"to":[{"name":null,"email":"probe@tmail.local"}],"date":"2026-09-02T10:03:40+03:00","size":100,"hasAttachment":true,"etag":null,"headers":{"from":[{"name":"Ada","email":"ada@example.org"}],"to":[{"name":null,"email":"probe@tmail.local"}],"cc":[],"bcc":[],"replyTo":[],"sender":[],"subject":"Contract test","date":"2026-09-02T10:03:40+03:00","messageId":"1@tmail.local","inReplyTo":[],"references":[],"listId":null,"listUnsubscribe":null,"precedence":null,"autoSubmitted":null,"invalid":{}},"text":"Hello from the fake.\n","html":null,"parts":[{"id":"1","role":"body","mime":"text/plain","filename":null,"size":21,"contentId":null,"charset":"utf-8","method":null},{"id":"2","role":"attachment","mime":"application/pdf","filename":"fake.pdf","size":3,"contentId":null,"charset":null,"method":null}]}'
           ;;
         move)
-          printf '%s' '{"action":"moved"}'
+          printf '%s' '{"count":1,"queued":false,"errors":[]}'
           ;;
         delete)
-          printf '%s' '{"action":"moved-to-trash"}'
+          printf '%s' '{"action":"movedToTrash","count":1,"ids":["env-1"],"queued":false,"errors":[]}'
           ;;
         add)
           # Draft creation (ADR 0002 finding 1): the new backend id.
-          printf '%s' '{"id":"new-draft-1","sent":false}'
+          printf '%s' '{"id":"new-draft-1","saved":true,"sent":false,"queued":false,"errors":[]}'
           ;;
       esac
       ;;
@@ -550,7 +567,11 @@ if [ "$SUB" = "flag" ]; then
     ok)
       # The flag commands echo the affected flags, not the resulting state
       # (ADR 0001 finding 6).
-      printf '%s' '{"flags":["seen"]}'
+      printf '%s' '{"flags":[{"raw":"\\Seen","iana":"seen"}],"count":1,"queued":false,"errors":[]}'
+      ;;
+    partial-exit3)
+      printf '%s' '{"flags":[{"raw":"\\Seen","iana":"seen"}],"count":1,"queued":false,"errors":[{"id":"env-2","code":"message-not-found","error":"Message not found in the mailbox"}]}'
+      exit 3
       ;;
     error-json)
       printf '%s' '{"error":"mailbox not found","sources":["maildir"]}'
@@ -585,20 +606,20 @@ if [ "$SUB" = "attachment" ]; then
       # here instead of silently succeeding.
       mkdir -p "$DIR"
       printf 'PDF-PAYLOAD-01' > "$DIR/report.pdf"
-      printf '%s' '{"attachments":[{"id":"'"$ID"'","filename":"report.pdf","mime":"application/pdf","size":14,"inline":false,"path":"'"$DIR"'/report.pdf"}]}'
+      printf '%s' '{"attachments":[{"id":"'"$ID"'","filename":"report.pdf","mime":"application/pdf","size":14,"role":"attachment","contentId":null,"path":"'"$DIR"'/report.pdf"}]}'
       ;;
     traversal)
       # A hostile filename in the MIME metadata; the file itself lives
       # inside the requested dir, but the reported name carries separators.
       mkdir -p "$DIR"
       printf 'EVIL-PAYLOAD' > "$DIR/evil.bin"
-      printf '%s' '{"attachments":[{"id":"3","filename":"../../evil.bin","mime":"application/octet-stream","size":12,"inline":false,"path":"'"$DIR"'/evil.bin"}]}'
+      printf '%s' '{"attachments":[{"id":"3","filename":"../../evil.bin","mime":"application/octet-stream","size":12,"role":"attachment","contentId":null,"path":"'"$DIR"'/evil.bin"}]}'
       ;;
     wrong-row)
-      printf '%s' '{"attachments":[{"id":"9","filename":"other.bin","mime":"application/octet-stream","size":1,"inline":false,"path":""}]}'
+      printf '%s' '{"attachments":[{"id":"9","filename":"other.bin","mime":"application/octet-stream","size":1,"role":"attachment","contentId":null,"path":""}]}'
       ;;
     no-path)
-      printf '%s' '{"attachments":[{"id":"3","filename":"report.pdf","mime":"application/pdf","size":14,"inline":false,"path":null}]}'
+      printf '%s' '{"attachments":[{"id":"3","filename":"report.pdf","mime":"application/pdf","size":14,"role":"attachment","contentId":null,"path":null}]}'
       ;;
     error-json)
       printf '%s' '{"error":"no such attachment","sources":["maildir"]}'

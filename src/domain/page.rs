@@ -29,10 +29,11 @@ pub struct Page<T> {
     pub items: Vec<T>,
     pub offset: usize,
     pub limit: usize,
-    /// `None` when the backend cannot provide a total (maildir, ADR 0001;
-    /// himalaya's envelope listing cannot either). A totals-capable backend
-    /// (e.g. IMAP) populates it directly — `has_next` is then exact and no
-    /// trait change is required (issue 5ab7).
+    /// `None` when the backend cannot provide a total (search, and
+    /// backends that do not answer counts, such as maildir in Himalaya 3).
+    /// `envelope list` populates it from the v3 `total` field, so
+    /// `has_next` is exact for a plain listing and no trait change is
+    /// required (issue 5ab7).
     pub total: Option<usize>,
 }
 

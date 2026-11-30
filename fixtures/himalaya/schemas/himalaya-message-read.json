@@ -1,5 +1,556 @@
 {
+  "$defs": {
+    "Address": {
+      "description": "A single email address with an optional display name.",
+      "properties": {
+        "email": {
+          "description": "The address itself.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The display name, `Alice` in `Alice <alice@example.org>`, `null`\nwhen absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "type": "object"
+    },
+    "Bytes": {
+      "description": "Binary content.",
+      "properties": {
+        "data": {
+          "contentEncoding": "base64",
+          "description": "The content, in base64.",
+          "type": "string"
+        },
+        "mime": {
+          "description": "The media type of the content.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The size of the content, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "data",
+        "size",
+        "mime"
+      ],
+      "type": "object"
+    },
+    "Flag": {
+      "description": "A flag attached to an envelope, keeping its wire spelling and IANA tag.",
+      "properties": {
+        "iana": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IanaFlag"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The IANA keyword it stands for, `null` for a keyword none\nregisters."
+        },
+        "raw": {
+          "description": "The spelling the backend stores: an IMAP flag or keyword, a JMAP\nkeyword, a Gmail label, a Maildir or mbox letter.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "raw",
+        "iana"
+      ],
+      "type": "object"
+    },
+    "IanaFlag": {
+      "description": "IANA-registered email keywords, per the canonical table at\n<https://www.iana.org/assignments/imap-jmap-keywords/>.\n\nThe values are listed in the order keywords sort in.",
+      "oneOf": [
+        {
+          "const": "seen",
+          "description": "The message has been read.",
+          "type": "string"
+        },
+        {
+          "const": "answered",
+          "description": "The message has been replied to.",
+          "type": "string"
+        },
+        {
+          "const": "flagged",
+          "description": "The message is marked for attention.",
+          "type": "string"
+        },
+        {
+          "const": "draft",
+          "description": "The message is an unsent draft.",
+          "type": "string"
+        },
+        {
+          "const": "deleted",
+          "description": "A sync verb rather than a flag to propagate.\n\nAdapters round-trip `\\Deleted` so single-side workflows behave,\nbut a sync translates it into a delete on the other side.",
+          "type": "string"
+        },
+        {
+          "const": "forwarded",
+          "description": "The message has been forwarded.",
+          "type": "string"
+        },
+        {
+          "const": "junk",
+          "description": "The message is junk.",
+          "type": "string"
+        },
+        {
+          "const": "not-junk",
+          "description": "The message has been marked as not junk.",
+          "type": "string"
+        },
+        {
+          "const": "phishing",
+          "description": "The message is a phishing attempt.",
+          "type": "string"
+        },
+        {
+          "const": "important",
+          "description": "The message is marked as important.",
+          "type": "string"
+        },
+        {
+          "const": "mdn-sent",
+          "description": "A disposition notification has been sent for the message.",
+          "type": "string"
+        }
+      ]
+    },
+    "InvalidAddresses": {
+      "description": "The address header entries unreadable as an address, as decoded text in\nheader order; group names and empty groups are no entries.",
+      "properties": {
+        "bcc": {
+          "description": "The unreadable entries of `Bcc`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cc": {
+          "description": "The unreadable entries of `Cc`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "from": {
+          "description": "The unreadable entries of `From`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "replyTo": {
+          "description": "The unreadable entries of `Reply-To`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sender": {
+          "description": "The unreadable entries of `Sender`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "to": {
+          "description": "The unreadable entries of `To`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "to",
+        "cc",
+        "bcc",
+        "replyTo",
+        "from",
+        "sender"
+      ],
+      "type": "object"
+    },
+    "MessageHeaders": {
+      "description": "The headers of a read message.",
+      "properties": {
+        "autoSubmitted": {
+          "description": "The `Auto-Submitted` header as found, decoded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bcc": {
+          "description": "The `Bcc` mailboxes, groups flattened.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        },
+        "cc": {
+          "description": "The `Cc` mailboxes, groups flattened.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        },
+        "date": {
+          "description": "The date as RFC 3339, with the offset the header carries, `Z` for\nUTC; `null` when absent or unreadable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "The `From` mailboxes, groups flattened.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        },
+        "inReplyTo": {
+          "description": "The ids of `In-Reply-To`, in order, without angle brackets, as\nenvelopes print them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "invalid": {
+          "$ref": "#/$defs/InvalidAddresses",
+          "description": "The entries of each address header that are not readable as an\naddress, dropped from the lists above."
+        },
+        "listId": {
+          "description": "The `List-ID` header as found, decoded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "listUnsubscribe": {
+          "description": "The `List-Unsubscribe` header as found, decoded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageId": {
+          "description": "The `Message-ID`, without angle brackets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "precedence": {
+          "description": "The `Precedence` header as found, decoded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "references": {
+          "description": "The ids of `References`, in order, without angle brackets.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "replyTo": {
+          "description": "The `Reply-To` mailboxes, groups flattened.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        },
+        "sender": {
+          "description": "The `Sender` mailboxes.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        },
+        "subject": {
+          "description": "The subject, RFC 2047 decoded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "The `To` mailboxes, groups flattened.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "cc",
+        "bcc",
+        "replyTo",
+        "sender",
+        "subject",
+        "date",
+        "messageId",
+        "inReplyTo",
+        "references",
+        "listId",
+        "listUnsubscribe",
+        "precedence",
+        "autoSubmitted",
+        "invalid"
+      ],
+      "type": "object"
+    },
+    "MessagePartView": {
+      "description": "One leaf part of a read message.",
+      "properties": {
+        "charset": {
+          "description": "The `charset` parameter, as found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contentId": {
+          "description": "The `Content-ID`, without angle brackets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filename": {
+          "description": "The file name, RFC 2231 and RFC 2047 decoded; `null` when the part\nnames none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "The id `attachment list` reports and `attachment download` takes.",
+          "type": "string"
+        },
+        "method": {
+          "description": "The `method` parameter of a `text/calendar` part, uppercased.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mime": {
+          "description": "The MIME type, lowercased.",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/PartRole",
+          "description": "What the part is to the message."
+        },
+        "size": {
+          "description": "The size of the part once its transfer encoding is undone, in\nbytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "mime",
+        "filename",
+        "size",
+        "contentId",
+        "charset",
+        "method"
+      ],
+      "type": "object"
+    },
+    "MessageReadOutput": {
+      "description": "The `message read` output: under `--json` the `envelope list` row, the\netag and the view; as text the view alone.",
+      "properties": {
+        "date": {
+          "default": null,
+          "description": "The author-claimed send time, from the `Date:` header, `null` when\nit is missing or unparseable.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "etag": {
+          "description": "The version of the message, always `null`: a message's body never\nchanges, and no write takes a version to match.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flags": {
+          "default": [],
+          "description": "The flags set on the message, a sorted set since wire order means\nnothing and a duplicate is nonsense.",
+          "items": {
+            "$ref": "#/$defs/Flag"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "from": {
+          "default": [],
+          "description": "The senders.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        },
+        "hasAttachment": {
+          "default": null,
+          "description": "Whether the message carries an attachment, `null` when the caller\ndid not ask or the backend cannot tell.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "headers": {
+          "$ref": "#/$defs/MessageHeaders",
+          "description": "The headers a reader acts on, decoded."
+        },
+        "html": {
+          "description": "The first `text/html` body part decoded to UTF-8; `null` when\nthere is none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "The identifier the backend knows the message by: an IMAP UID, a\nJMAP email id, a Maildir filename id.",
+          "type": "string"
+        },
+        "inReplyTo": {
+          "default": [],
+          "description": "The messages this one replies to, from its `In-Reply-To:` header.\n\nA list, the grammar being `1*msg-id`. Each id is normalised like\n`messageId`, so a client pairs a reply with its parent\nfrom a listing alone.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "messageId": {
+          "default": null,
+          "description": "The RFC 5322 section 3.6.4 `Message-ID:`, normalised so it is\nstable across every backend storing the message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parts": {
+          "description": "Every leaf part, depth first.",
+          "items": {
+            "$ref": "#/$defs/MessagePartView"
+          },
+          "type": "array"
+        },
+        "size": {
+          "default": null,
+          "description": "The size of the raw RFC 5322 message, in bytes, `null` when the\nbackend gives none.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "subject": {
+          "default": null,
+          "description": "The `Subject:` header, decoded; `null` when the message has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "Every `text/plain` body part decoded to UTF-8, in order, joined by\na blank line; `null` when there is none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "default": [],
+          "description": "The primary recipients.",
+          "items": {
+            "$ref": "#/$defs/Address"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "messageId",
+        "inReplyTo",
+        "flags",
+        "subject",
+        "from",
+        "to",
+        "date",
+        "size",
+        "hasAttachment",
+        "etag",
+        "headers",
+        "text",
+        "html",
+        "parts"
+      ],
+      "type": "object"
+    },
+    "PartRole": {
+      "description": "What a part is to a reader.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "Text of the message: a `text/plain` or `text/html` part that\nnames no file.",
+          "type": "string"
+        },
+        {
+          "const": "inline",
+          "description": "An image the HTML body shows, marked inline or carrying a\n`Content-ID`.",
+          "type": "string"
+        },
+        {
+          "const": "attachment",
+          "description": "Anything else, attached messages included.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/himalaya/v3/himalaya-message-read.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Parsed message rendered for reading: a minimal header block followed\nby a per-part walk (one summary line each, plus the decoded contents\nof plain-text parts), or the raw parsed message as JSON.",
-  "title": "MessageView"
+  "anyOf": [
+    {
+      "$ref": "#/$defs/MessageReadOutput",
+      "description": "The item, as the command reads it."
+    },
+    {
+      "$ref": "#/$defs/Bytes",
+      "description": "Under `--raw` (`--format raw` on Gmail), the RFC 5322 message."
+    }
+  ],
+  "description": "What a reading command prints: the item, or the message bytes.",
+  "title": "ViewOrRaw"
 }

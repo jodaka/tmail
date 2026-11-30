@@ -27,7 +27,7 @@ brew install jodaka/tap/tmail   # installs himalaya automatically
 Tmail itself is built from source on every platform; only the Himalaya CLI
 dependency has platform-specific installers.
 
-1. Install the Himalaya CLI (v2.x, with the backend feature you need):
+1. Install the Himalaya CLI (v3.x, with the backend feature you need):
 
    ```sh
    # macOS
@@ -87,16 +87,18 @@ dependency has platform-specific installers.
   Unix-only, so end-to-end terminal behavior there is exercised by the
   test suite rather than a scripted terminal session.
 - Stable Rust (2024 edition)
-- `himalaya` CLI v2.x installed and on `PATH` (Tmail checks at startup and
-  refuses to start with an actionable error if it is missing)
+- `himalaya` CLI v3.x installed and on `PATH` (Tmail 1.0 is not compatible
+  with 2.x; it checks at startup and refuses to start with an actionable
+  error if the binary is missing)
 
 ## Running
 
 ```sh
-cargo run --release                          # himalaya's default config
-cargo run --release -- path/to/config.toml   # explicit config file
-TMAIL_CONFIG=path/to/config.toml cargo run --release
-tmail --configure                            # account setup wizard
+tmail                                        # default configs
+tmail path/to/tmail-config.toml              # explicit tmail config
+TMAIL_CONFIG=path/to/tmail-config.toml tmail
+tmail --migrate [path/to/old-config.toml]    # move a legacy shared config
+tmail --configure [path/to/himalaya.toml]    # account setup wizard
 tmail --debug                                # verbose logging; all output
                                              # goes to a rotating file under
                                              # the system temp dir (on

@@ -136,7 +136,7 @@ fn envelope_list_argv_is_exact_and_maps_1based_pages() {
     );
     assert_eq!(page.offset, 40);
     assert_eq!(page.limit, 20);
-    assert_eq!(page.total, None);
+    assert_eq!(page.total, Some(3), "the v3 listing carries a total");
 }
 
 #[test]
@@ -888,7 +888,7 @@ if [ "$SUB" = "envelope" ]; then
   # The sweeper parks here (with its spawned keep captured) while the
   # later save confirms and publishes the newer copy.
   while [ ! -f "$BARRIER" ]; do sleep 0.02; done
-  printf '%s' '{"envelopes":[{"id":"d1","message-id":"123.draft@tmail.local","in-reply-to":[],"flags":[],"subject":"one","from":[],"date":null},{"id":"d2","message-id":"123.draft@tmail.local","in-reply-to":[],"flags":[],"subject":"two","from":[],"date":null}]}'
+  printf '%s' '{"envelopes":[{"id":"d1","messageId":"123.draft@tmail.local","inReplyTo":[],"flags":[],"subject":"one","from":[],"to":[],"date":null,"size":null,"hasAttachment":false},{"id":"d2","messageId":"123.draft@tmail.local","inReplyTo":[],"flags":[],"subject":"two","from":[],"to":[],"date":null,"size":null,"hasAttachment":false}],"nextPage":null,"total":2,"errors":[]}'
   exit 0
 fi
 
@@ -1391,6 +1391,85 @@ fn send_outcomes_follow_the_phase_0_characterization() {
         outcome,
         tmail::domain::SendOutcome::Unknown { .. }
     ));
+}
+
+#[test]
+fn a_partial_envelope_page_keeps_the_items_it_listed() {
+    // Exit 3 with an `errors` array: one unreadable envelope must not
+    // discard the rest of the page.
+    let fake = FakeHimalaya::spawn("ok", "partial-exit3");
+    let page = block(backend(&fake, Some("probe")).list_messages(ctx(), page_request("INBOX", 0)))
+        .expect("a partial page is still a page");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].subject, "Kept");
+    assert_eq!(page.total, Some(2));
+}
+
+#[test]
+fn a_partial_bulk_write_reports_the_failed_ids() {
+    // The other ids were flagged; the failure is reported as a
+    // non-retryable partial outcome (retrying would repeat the rest).
+    let fake = FakeHimalaya::spawn_full("ok", "ok", "ok", "partial-exit3");
+    let err = block(backend(&fake, Some("probe")).set_read_bulk(
+        ctx(),
+        vec![locator("INBOX", "env-1"), locator("INBOX", "env-2")],
+        true,
+    ))
+    .expect_err("one id failed");
+    match err {
+        BackendError::Partial { error_code, detail } => {
+            assert_eq!(error_code.as_deref(), Some("message-not-found"));
+            assert!(detail.contains("env-2"), "{detail}");
+        }
+        other => panic!("expected a partial outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_single_item_partial_failure_reaches_the_ui() {
+    // One id asked: its failure is the operation's failure, with the
+    // stable code attached.
+    let fake = FakeHimalaya::spawn_full("ok", "ok", "ok", "partial-exit3");
+    let err = block(backend(&fake, Some("probe")).set_read(ctx(), locator("INBOX", "env-2"), true))
+        .expect_err("the requested message failed");
+    match err {
+        BackendError::Partial { error_code, detail } => {
+            assert_eq!(error_code.as_deref(), Some("message-not-found"));
+            assert!(detail.contains("env-2"), "{detail}");
+        }
+        other => panic!("expected a partial outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn send_exit_three_receipts_map_to_their_outcomes() {
+    use tmail::domain::SendOutcome;
+
+    // Delivered but the copy failed: ambiguous, never a safe retry.
+    let fake = FakeHimalaya::spawn_send("ok", "ok", "ok", "ok", "sent-copy-failed");
+    let outcome = block(backend_with_identity(&fake).send_message(ctx(), outbound())).unwrap();
+    assert!(matches!(
+        outcome,
+        SendOutcome::SentButCopyFailed { code: Some(3), .. }
+    ));
+    assert!(outcome.is_ambiguous());
+    assert!(outcome.detail().contains("mailbox-not-found"));
+
+    // Queued by a sync engine: accepted, not delivered, retry duplicates.
+    let fake = FakeHimalaya::spawn_send("ok", "ok", "ok", "ok", "queued");
+    let outcome = block(backend_with_identity(&fake).send_message(ctx(), outbound())).unwrap();
+    assert!(matches!(outcome, SendOutcome::Unknown { .. }));
+    assert!(outcome.is_ambiguous());
+
+    // A refused recipient reached nobody: safe to retry.
+    let fake = FakeHimalaya::spawn_send("ok", "ok", "ok", "ok", "refused");
+    let outcome = block(backend_with_identity(&fake).send_message(ctx(), outbound())).unwrap();
+    assert!(matches!(
+        outcome,
+        SendOutcome::FailedBeforeDelivery { code: Some(3), .. }
+    ));
+    assert!(!outcome.is_ambiguous());
+    assert!(outcome.detail().contains("recipient-refused"));
 }
 
 #[test]

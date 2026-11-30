@@ -1,8 +1,8 @@
 //! Format-preserving writer for the wizard account (ADR 0003 §3.6).
 //!
-//! The wizard merges the new `[accounts.<name>]` block into the single
-//! TOML file shared with himalaya with `toml_edit`, so existing
-//! accounts, `[tmail]` tables, comments and ordering survive. The
+//! The wizard merges the new `[accounts.<name>]` block into the Himalaya
+//! config file with `toml_edit`, so existing accounts, comments and
+//! ordering survive (`[tmail]` settings live in tmail's own file). The
 //! account block is built by composing a TOML fragment string and
 //! parsing it with `toml_edit` (matching himalaya's own wizard output:
 //! dotted `imap.sasl.plain.*` keys), then inserted wholesale. A
@@ -274,7 +274,7 @@ pub fn save_account(path: &Path, draft: &DraftAccount) -> Result<SaveReport, Str
 /// dotfile tree where it belongs. Existing plain files return their own
 /// path unchanged. The walk is bounded: a symlink cycle is a broken
 /// setup, reported instead of spun on.
-fn resolve_write_target(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_write_target(path: &Path) -> Result<PathBuf, String> {
     /// Beyond this many hops the chain is a cycle (or a broken setup);
     /// real dotfile layouts never nest links more deeply.
     const MAX_SYMLINK_HOPS: usize = 32;
@@ -467,7 +467,7 @@ fn toml_str(value: &str) -> String {
 /// is preserved — tightened to owner-only when `owner_only` requires
 /// (review.md finding 6: a raw secret never persists into a
 /// shared-readable file).
-fn write_document(
+pub(crate) fn write_document(
     path: &Path,
     doc: &DocumentMut,
     created: bool,
@@ -519,7 +519,11 @@ fn write_all_or_cleanup<W: std::io::Write>(
 // `owner_only` only shapes permissions in the `#[cfg(unix)]` block below;
 // Windows treats it as unused without weakening the Unix contract.
 #[cfg_attr(not(unix), allow(unused_variables))]
-fn write_existing_atomically(path: &Path, bytes: &[u8], owner_only: bool) -> Result<(), String> {
+pub(crate) fn write_existing_atomically(
+    path: &Path,
+    bytes: &[u8],
+    owner_only: bool,
+) -> Result<(), String> {
     static TMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "toml.tmp-{}-{}",

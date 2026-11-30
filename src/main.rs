@@ -35,22 +35,29 @@ use tmail::ui::{RenderContext, Theme};
 
 /// What the command line asked for. Flags may appear in any order:
 /// `--configure [path]` starts the wizard regardless of config state
-/// (ADR 0003 §3.1), `--theme <name>` overrides the configured palette,
-/// and the positional argument is the config path. Any other `-`
-/// argument is a hard usage error. `--version` short-circuits the run
-/// (packagers probe it), so it composes with any other flags. `--debug`
+/// (ADR 0003 §3.1), `--migrate [path]` moves a legacy shared
+/// configuration into the split layout, `--theme <name>` overrides the
+/// configured palette, and the positional argument is the config path. Any
+/// other `-` argument is a hard usage error. `--version` short-circuits the
+/// run (packagers probe it), so it composes with any other flags. `--debug`
 /// turns on file-level debug tracing regardless of build profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Invocation {
     configure: bool,
+    /// Where the wizard writes the account: the Himalaya config, not
+    /// tmail's own file (which `config` names).
+    configure_path: Option<PathBuf>,
+    migrate: bool,
+    force: bool,
     config: Option<PathBuf>,
     theme: Option<String>,
     version: bool,
     debug: bool,
 }
 
-const USAGE: &str =
-    "usage: tmail [--version] [--configure [path]] [--theme <name>] [--debug] [config.toml]";
+const USAGE: &str = "usage: tmail [--version] [--configure [himalaya-config]] \
+                     [--migrate [legacy-config]] [--force] [--theme <name>] \
+                     [--debug] [tmail-config]";
 
 fn parse_invocation() -> Result<Invocation, String> {
     parse_args(std::env::args().skip(1))
@@ -62,6 +69,9 @@ where
 {
     let mut invocation = Invocation {
         configure: false,
+        configure_path: None,
+        migrate: false,
+        force: false,
         config: None,
         theme: None,
         version: false,
@@ -72,11 +82,21 @@ where
         match arg.as_str() {
             "--version" => invocation.version = true,
             "--debug" => invocation.debug = true,
+            "--force" => invocation.force = true,
             "--configure" => {
                 invocation.configure = true;
                 // The optional path value: only when it does not look
                 // like the next flag (which stays queued for the loop to
                 // classify).
+                if let Some(path) = args.next_if(|next| !next.starts_with('-')) {
+                    if invocation.configure_path.is_some() {
+                        return Err(String::from("--configure given more than once"));
+                    }
+                    invocation.configure_path = Some(PathBuf::from(path));
+                }
+            }
+            "--migrate" => {
+                invocation.migrate = true;
                 if let Some(path) = args.next_if(|next| !next.starts_with('-')) {
                     set_positional(&mut invocation, PathBuf::from(path))?;
                 }
@@ -98,6 +118,14 @@ where
             }
         }
     }
+    if invocation.migrate && invocation.configure {
+        return Err(String::from(
+            "--migrate cannot be combined with --configure",
+        ));
+    }
+    if invocation.force && !invocation.migrate {
+        return Err(String::from("--force is only valid with --migrate"));
+    }
     Ok(invocation)
 }
 
@@ -108,6 +136,42 @@ fn set_positional(invocation: &mut Invocation, path: PathBuf) -> Result<(), Stri
         return Err(String::from("too many arguments"));
     }
     invocation.config = Some(path);
+    Ok(())
+}
+
+/// Run `tmail --migrate [path]`: move a legacy shared `[tmail]` table into
+/// tmail's own config file. The positional argument is the source (the
+/// Himalaya config), defaulting to the first well-known location;
+/// `TMAIL_CONFIG` names the destination, defaulting to the XDG location.
+fn run_migrate(invocation: &Invocation) -> Result<(), String> {
+    let legacy = match &invocation.config {
+        Some(path) => path.clone(),
+        None => tmail::config::existing_himalaya_path().ok_or_else(|| {
+            String::from(
+                "no Himalaya config found in the well-known locations; \
+                 pass its path: tmail --migrate <path>",
+            )
+        })?,
+    };
+    let target = tmail::config::default_tmail_save_path(None).ok_or_else(|| {
+        String::from("no home directory to place tmail's config in; set TMAIL_CONFIG")
+    })?;
+    let report = tmail::config::migrate::migrate(&legacy, &target, invocation.force)?;
+    if !report.changed {
+        println!("Nothing to migrate in {}.", report.himalaya_path.display());
+        return Ok(());
+    }
+    println!(
+        "Moved [tmail] settings from {} to {}.",
+        report.himalaya_path.display(),
+        report.tmail_path.display()
+    );
+    if let Some(key) = report.himalaya_config_key.as_deref() {
+        println!("Himalaya config pinned in [tmail].himalaya_config = {key}.");
+    }
+    for backup in &report.backups {
+        println!("Backup written to {}.", backup.display());
+    }
     Ok(())
 }
 
@@ -131,6 +195,18 @@ fn main() -> ExitCode {
     if invocation.version {
         println!("tmail {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+
+    // Migration is plain file I/O and must work on a broken legacy config,
+    // before any runtime, terminal, or Himalaya invocation exists.
+    if invocation.migrate {
+        return match run_migrate(&invocation) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("tmail: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -207,11 +283,8 @@ async fn session(
     // `[accounts]` table is missing or empty. A file that exists with
     // accounts is never hijacked, even the multi-account-without-default
     // case (startup issues explain it, as today).
-    let wizard_needed = invocation.configure
-        || match &config.path {
-            None => true,
-            Some(path) => !tmail::config::accounts_present(path),
-        };
+    let wizard_needed =
+        invocation.configure || !tmail::config::accounts_present_in(&config.himalaya_paths);
 
     let backend: Arc<dyn MailBackend> = Arc::new(HimalayaCliBackend::from_config(&config));
     // Platform open-with adapter for saved attachments (plan §15).
@@ -278,7 +351,7 @@ async fn session(
     .with_backend_call_budget(config.mail.max_concurrent_backend_calls);
 
     if wizard_needed {
-        start_wizard(&mut state, invocation);
+        start_wizard(&mut state, invocation, &config);
     } else {
         // Startup work flows through the same reducer path as everything
         // else: with no mailboxes loaded yet, Refresh starts the mailbox
@@ -350,7 +423,13 @@ fn load_validated_config(
         account_override,
     );
     let mut issues: Vec<String> = if invocation.configure {
-        Vec::new()
+        // The wizard owns configuration problems, except a legacy shared
+        // config: it cannot connect (Himalaya refuses the file) and would
+        // write accounts into a broken setup.
+        issues
+            .into_iter()
+            .filter(|issue| issue.contains(tmail::config::MIGRATE_HINT))
+            .collect()
     } else {
         issues
     };
@@ -358,6 +437,18 @@ fn load_validated_config(
         issues.push(format!(
             "the {} executable was not found on PATH; install it or point PATH at it",
             tmail::backend::himalaya::PROGRAM,
+        ));
+    } else if let Some(major) =
+        tmail::backend::himalaya::version_major(tmail::backend::himalaya::PROGRAM)
+        && major != tmail::backend::himalaya::HIMALAYA_MAJOR
+    {
+        // Tmail 1.0 speaks Himalaya 3's config, reader, search and failure
+        // contract; a 2.x binary would fail in confusing ways.
+        issues.push(format!(
+            "tmail 1.0 requires Himalaya {supported}.x, but `{program}` reports {major}.x; \
+             install Himalaya {supported}.x (and run `tmail --migrate` for an old config)",
+            supported = tmail::backend::himalaya::HIMALAYA_MAJOR,
+            program = tmail::backend::himalaya::PROGRAM,
         ));
     }
     // The keymap is built here (not inside the config parser): conflicts
@@ -500,8 +591,11 @@ fn seed_state(
 /// reducer suppresses mailbox warmup and swallows mailbox keys. The file
 /// snapshots (existing account names, default holder, permissions) happen
 /// here — I/O stays out of the reducer.
-fn start_wizard(state: &mut AppState, invocation: &Invocation) {
-    let save_path = tmail::config::default_save_path(invocation.config.as_deref());
+fn start_wizard(state: &mut AppState, invocation: &Invocation, config: &tmail::config::Config) {
+    let save_path = invocation
+        .configure_path
+        .clone()
+        .or_else(|| tmail::config::default_himalaya_save_path(config));
     let (existing_names, default_name, shared_readable) = save_path
         .as_deref()
         .map(|path| {
@@ -905,11 +999,21 @@ mod cli_tests {
     fn configure_without_and_with_path() {
         let bare = invocation(&["--configure"]);
         assert!(bare.configure);
+        assert_eq!(bare.configure_path, None);
         assert_eq!(bare.config, None);
 
-        let with_path = invocation(&["--configure", "cfg.toml"]);
+        let with_path = invocation(&["--configure", "himalaya.toml"]);
         assert!(with_path.configure);
-        assert_eq!(with_path.config, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(
+            with_path.configure_path,
+            Some(PathBuf::from("himalaya.toml"))
+        );
+        assert_eq!(with_path.config, None);
+
+        // The wizard target and tmail's own config can both be named.
+        let both = invocation(&["--configure", "himalaya.toml", "tmail.toml"]);
+        assert_eq!(both.configure_path, Some(PathBuf::from("himalaya.toml")));
+        assert_eq!(both.config, Some(PathBuf::from("tmail.toml")));
     }
 
     #[test]
@@ -924,7 +1028,8 @@ mod cli_tests {
         assert_eq!(before.theme.as_deref(), Some("light"));
 
         let with_path = invocation(&["--configure", "cfg.toml", "--theme", "light"]);
-        assert_eq!(with_path.config, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(with_path.configure_path, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(with_path.config, None);
         assert_eq!(with_path.theme.as_deref(), Some("light"));
 
         let plain = invocation(&["--theme", "default"]);
@@ -940,7 +1045,8 @@ mod cli_tests {
         let composed = invocation(&["--version", "--configure", "cfg.toml"]);
         assert!(composed.version, "--version composes with other flags");
         assert!(composed.configure);
-        assert_eq!(composed.config, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(composed.configure_path, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(composed.config, None);
 
         let trailing = invocation(&["--theme", "light", "--version"]);
         assert!(trailing.version);
@@ -960,7 +1066,8 @@ mod cli_tests {
         let first = invocation(&["--debug", "--configure", "cfg.toml"]);
         assert!(first.debug);
         assert!(first.configure);
-        assert_eq!(first.config, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(first.configure_path, Some(PathBuf::from("cfg.toml")));
+        assert_eq!(first.config, None);
 
         let last = invocation(&["--configure", "--debug"]);
         assert!(last.debug);
@@ -983,7 +1090,36 @@ mod cli_tests {
     fn repeated_flags_and_second_positional_are_usage_errors() {
         assert!(parse_args(args(&["--theme", "light", "--theme", "dark"])).is_err());
         assert!(parse_args(args(&["a.toml", "b.toml"])).is_err());
-        assert!(parse_args(args(&["--configure", "a.toml", "b.toml"])).is_err());
+        assert!(parse_args(args(&["--configure", "a.toml", "--configure", "b.toml"])).is_err());
+    }
+
+    #[test]
+    fn migrate_flag_takes_the_optional_legacy_path() {
+        let bare = invocation(&["--migrate"]);
+        assert!(bare.migrate);
+        assert_eq!(bare.config, None);
+
+        let with_path = invocation(&["--migrate", "old/shared.toml"]);
+        assert!(with_path.migrate);
+        assert_eq!(with_path.config, Some(PathBuf::from("old/shared.toml")));
+
+        let forced = invocation(&["--migrate", "--force"]);
+        assert!(forced.migrate);
+        assert!(forced.force);
+        assert_eq!(forced.config, None);
+    }
+
+    #[test]
+    fn migrate_conflicts_with_configure_and_force_needs_migrate() {
+        assert!(parse_args(args(&["--migrate", "--configure"])).is_err());
+        assert!(parse_args(args(&["--force"])).is_err());
+        assert!(parse_args(args(&["--force", "--configure"])).is_err());
+    }
+
+    #[test]
+    fn migrate_is_off_by_default() {
+        assert!(!invocation(&[]).migrate);
+        assert!(!invocation(&[]).force);
     }
 
     #[test]

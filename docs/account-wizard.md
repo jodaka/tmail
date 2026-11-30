@@ -42,9 +42,10 @@ entry is found. The flow:
    provisioning failure aborts the save: the confirm screen shows the
    error and the user can retry.
 
-The account is merged into the shared config file with
-format-preserving edits: existing accounts, `[tmail]` tables, comments
-and ordering survive. A freshly created config file gets mode `0600`;
+The account is merged into the Himalaya config file with
+format-preserving edits: existing accounts, comments and ordering
+survive. Tmail's own settings live in a separate file (see
+[Configuration](configuration.md)). A freshly created config file gets mode `0600`;
 an existing group/world-readable config that is about to receive a
 stored raw password is tightened to owner-only before the write — the
 save screen and the completion screen both say so. `password.cmd` never

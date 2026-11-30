@@ -13,9 +13,9 @@ plan. No code changes are proposed for v1.
   dependencies. License is Apache-2.0 OR MIT — bundling and redistribution
   are permitted with attribution (include the license texts).
 - Official release artifacts cover the platforms Tmail targets and more
-  (v2.1.0): `aarch64-darwin` (5.7 MB tgz), `x86_64-darwin`, `x86_64-linux`,
+  (v3.0.0): `aarch64-darwin`, `x86_64-darwin`, `x86_64-linux`,
   `aarch64-linux`, plus armv6/7, i686, Windows. Cargo features compiled
-  in: smtp, imap, jmap, gmail, msgraph, m2dir, pimdir, maildir,
+  in: smtp, imap, jmap, gmail, msgraph, maildir, mbox, pimdir, sieve,
   rustls-ring — i.e. the pre-built binary covers every backend Tmail needs.
 - Tmail already gates on the executable at startup (`himalaya --version`,
   config validation) and pins behavior via JSON-schema/fixture contract

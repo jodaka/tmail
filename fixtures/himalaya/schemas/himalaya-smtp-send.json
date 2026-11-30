@@ -1,0 +1,84 @@
+{
+  "$defs": {
+    "SmtpSendOutput": {
+      "description": "The `smtp send` output: the envelope the server accepted, the\ntransaction returning no id.",
+      "properties": {
+        "mailFrom": {
+          "description": "The reverse path, as sent in `MAIL FROM`.",
+          "type": "string"
+        },
+        "rcptTo": {
+          "description": "The forward paths, as sent in `RCPT TO`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "mailFrom",
+        "rcptTo"
+      ],
+      "type": "object"
+    },
+    "SmtpSendRefusal": {
+      "description": "One reply refusing an `smtp send`.",
+      "properties": {
+        "code": {
+          "description": "The reply code, 4xx or 5xx.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rcptTo": {
+          "description": "The forward path the server refused, `null` for a refused `MAIL\nFROM` or `DATA`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The text of the reply.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rcptTo",
+        "code",
+        "text"
+      ],
+      "type": "object"
+    },
+    "SmtpSendRefusalOutput": {
+      "description": "The result of an `smtp send` the server refused: each refusing reply,\nthe message reaching nobody.",
+      "properties": {
+        "refusals": {
+          "description": "The refusing replies in order received: one for `MAIL FROM` or\n`DATA`, one per recipient when the server refused them all.",
+          "items": {
+            "$ref": "#/$defs/SmtpSendRefusal"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "refusals"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/himalaya/v3/himalaya-smtp-send.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SmtpSendOutput",
+      "description": "The server accepted the message."
+    },
+    {
+      "$ref": "#/$defs/SmtpSendRefusalOutput",
+      "description": "The server refused it."
+    }
+  ],
+  "description": "The schema of `smtp send`: the envelope sent, or the refusals, told\napart by `refusals`.",
+  "title": "SmtpSendOutcome"
+}

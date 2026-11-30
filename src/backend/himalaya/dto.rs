@@ -7,7 +7,6 @@
 //! instead of failing. `iana` flags are deliberately read as plain strings:
 //! a future himalaya adding a new IANA flag must not break parsing.
 
-use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
 /// `mailbox list --json` (schema: himalaya-mailbox-list.json).
@@ -18,7 +17,7 @@ pub(crate) struct MailboxesDto {
 }
 
 /// One mailbox row. `id` and `name` are schema-required; on maildir `id` is
-/// the absolute directory path (verified on himalaya 2.1.0) and both are
+/// the absolute directory path (verified on himalaya 3.0.0) and both are
 /// used verbatim for follow-up `-m` arguments.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct MailboxDto {
@@ -53,35 +52,41 @@ pub(crate) struct ImapMailboxDto {
 }
 
 /// `envelope list --json` (schema: himalaya-envelope-list.json).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct EnvelopesDto {
     #[serde(default)]
     pub envelopes: Vec<EnvelopeDto>,
+    /// How many messages the mailbox holds, `null` when the backend does
+    /// not answer it (and always for `envelope search`).
+    #[serde(default)]
+    pub total: Option<u64>,
 }
 
-/// One envelope row. There is no snippet field (ADR 0001 finding 2) and no
-/// total, so Tmail's snippet stays absent and pages have unknown totals.
+/// One envelope row (Himalaya 3 shape: camelCase, nullable subject).
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct EnvelopeDto {
     pub id: String,
-    /// `Message-ID:` header value; `None` when missing (schema default).
-    #[serde(rename = "message-id", default)]
+    /// `Message-ID:` header value, without angle brackets; `None` when
+    /// missing.
+    #[serde(rename = "messageId", default)]
     pub message_id: Option<String>,
     #[serde(default)]
     pub flags: Vec<FlagDto>,
     #[serde(default)]
     pub from: Vec<AddressDto>,
+    /// The `Subject:` header, `null` when the message has none.
     #[serde(default)]
-    pub subject: String,
+    pub subject: Option<String>,
     /// Recipients, mapped into the reader's meta block (Phase 4).
     #[serde(default)]
     pub to: Vec<AddressDto>,
-    /// ISO-8601 with offset; `None` when the header is missing/unparseable.
+    /// RFC 3339 with offset (`Z` for UTC); `None` when missing. Kept as
+    /// text and parsed leniently, so one odd date cannot fail the page.
     #[serde(default)]
-    pub date: Option<DateTime<FixedOffset>>,
-    /// Only populated when the caller opted in (ADR 0001 finding 9); Tmail
+    pub date: Option<String>,
+    /// Only populated when the caller opted in (`--has-attachment`); Tmail
     /// does not opt in for list rows.
-    #[serde(rename = "has-attachment", default)]
+    #[serde(rename = "hasAttachment", default)]
     pub has_attachment: Option<bool>,
 }
 
@@ -111,181 +116,80 @@ pub(crate) struct MessageAddDto {
     pub id: String,
 }
 
-// ── `message read --json` (ADR 0001 finding 10) ──────────────────────────
+// ── `message read --json` (Himalaya 3 view) ──────────────────────────────
 //
-// The raw serde dump of `mail_parser::Message`: a part list plus the part
-// indexes that hold the plain-text body, the HTML body, and the attachments.
-// Everything optional carries `#[serde(default)]` so a future himalaya (or
-// an exotic message) cannot crash the reader.
+// Himalaya 3 prints the envelope row flattened beside a normalised,
+// backend-independent view: decoded headers, the plain-text and HTML bodies
+// already decoded to UTF-8, and one row per leaf MIME part. Everything
+// optional carries `#[serde(default)]`, and unknown keys (listId, invalid,
+// contentId, charset, ...) are ignored, so a future Himalaya minor cannot
+// crash the reader.
 
-/// The parsed-message dump for `message read`.
-#[derive(Debug, Clone, Deserialize)]
+/// The `message read --json` payload: the view is what Tmail renders; the
+/// flattened envelope keys beside it are ignored here (the reader takes
+/// every header from `headers`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct MessageReadDto {
     #[serde(default)]
-    pub parts: Vec<PartDto>,
-    /// Indexes into `parts` holding `text/plain` bodies.
+    pub headers: MessageHeadersDto,
+    /// Every `text/plain` body part, decoded and joined by a blank line.
     #[serde(default)]
-    pub text_body: Vec<usize>,
-    /// Indexes into `parts` holding `text/html` bodies.
+    pub text: Option<String>,
+    /// The first `text/html` body part, decoded.
     #[serde(default)]
-    pub html_body: Vec<usize>,
-    /// Indexes into `parts` holding attachments.
+    pub html: Option<String>,
+    /// Every leaf part, depth first.
     #[serde(default)]
-    pub attachments: Vec<usize>,
+    pub parts: Vec<MessagePartDto>,
 }
 
-/// One MIME part: headers plus a tagged body.
+/// The headers a reader acts on, decoded by Himalaya.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageHeadersDto {
+    #[serde(default)]
+    pub from: Vec<AddressDto>,
+    #[serde(default)]
+    pub to: Vec<AddressDto>,
+    #[serde(default)]
+    pub cc: Vec<AddressDto>,
+    #[serde(default)]
+    pub bcc: Vec<AddressDto>,
+    /// `null` when the message has no Subject.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// RFC 3339 with the header's offset, `Z` for UTC.
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Without angle brackets.
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// Without angle brackets, in order.
+    #[serde(default)]
+    pub in_reply_to: Vec<String>,
+    /// Without angle brackets, in order.
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+/// One leaf MIME part of the read view. `id` is the same id
+/// `attachment list` reports and `attachment download` takes (the 1-based
+/// position in the whole message, so ids gap over multipart containers).
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct PartDto {
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessagePartDto {
+    pub id: String,
+    /// `body`, `inline`, or `attachment`.
     #[serde(default)]
-    pub headers: Vec<HeaderDto>,
+    pub role: String,
     #[serde(default)]
-    pub body: Option<BodyDto>,
-}
-
-/// One header as a `(name, tagged value)` pair.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct HeaderDto {
+    pub mime: Option<String>,
     #[serde(default)]
-    pub name: HeaderNameDto,
+    pub filename: Option<String>,
+    /// Decoded size in bytes; negative values (never sent) become `None`.
     #[serde(default)]
-    pub value: Option<HeaderValueDto>,
-}
-
-/// mail_parser's serde dumps header names in two shapes: known names as
-/// plain lowercase strings (`"received"`, `"content_type"`) and every
-/// name outside its enum as a tagged map (`{"other":"Delivered-To"}`) —
-/// the shape real mail carries in bulk (Delivered-To, ARC-*, DKIM-,
-/// List-*, X-*). The untagged wrapper plus the catch-all keep any future
-/// name shape from failing the whole message (real-capture finding:
-/// `invalid type: map, expected a string at line 1 column 79`).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum HeaderNameDto {
-    Plain(String),
-    Tagged {
-        other: String,
-    },
-    /// Catch-all for name shapes Tmail does not interpret (they only need
-    /// to parse, not to be read). Constructed by the untagged serde
-    /// fallback; the payload is deliberately ignored.
-    #[allow(
-        dead_code,
-        reason = "serde untagged catch-all; payload unread by design"
-    )]
-    Other(serde_json::Value),
-}
-
-impl Default for HeaderNameDto {
-    fn default() -> Self {
-        Self::Plain(String::new())
-    }
-}
-
-impl HeaderNameDto {
-    /// The name as written on the wire: the plain string, the `other`
-    /// tag's value, or `""` for anything else (never matches a lookup).
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::Plain(name) => name,
-            Self::Tagged { other } => other,
-            Self::Other(_) => "",
-        }
-    }
-}
-
-/// Header values are externally tagged on the wire (`{"Text": …}`,
-/// `{"Address": …}`, `{"DateTime": …}`, `{"ContentType": …}`, …). The
-/// outer untagged wrapper falls back to a raw value so unknown header
-/// kinds never fail the whole message.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum HeaderValueDto {
-    Known(KnownHeaderValue),
-    /// Catch-all for value kinds Tmail does not interpret (they only need
-    /// to parse, not to be read). Constructed by the untagged serde
-    /// fallback; the payload is deliberately ignored.
-    #[allow(
-        dead_code,
-        reason = "serde untagged catch-all; payload unread by design"
-    )]
-    Other(serde_json::Value),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) enum KnownHeaderValue {
-    Text(String),
-    /// `References`-shaped headers arrive as a list of ids (mail_parser
-    /// serde dump); joined into the bare space-separated form.
-    TextList(Vec<String>),
-    Address(AddressValueDto),
-    DateTime(RawDateTimeDto),
-    ContentType(ContentTypeDto),
-}
-
-/// `message read --json` address shape: mail_parser serializes the email
-/// as `address` (the envelope listing uses `email`, ADR 0001 finding 10).
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct PartAddressDto {
-    #[serde(default)]
-    pub name: Option<String>,
-    pub address: String,
-}
-
-/// `{"Address": {"List": [...]}}` (and group form, mapped leniently).
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) enum AddressValueDto {
-    List(Vec<PartAddressDto>),
-    Group(Vec<AddressGroupDto>),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct AddressGroupDto {
-    #[serde(default)]
-    pub addresses: Vec<PartAddressDto>,
-}
-
-/// mail_parser's `DateTime` serde shape (fixture shape, ADR 0001 finding
-/// 10): wall-clock fields plus the offset carried as `tz_hour`/`tz_minute`
-/// with `tz_before_gmt` as the sign.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RawDateTimeDto {
-    #[serde(default)]
-    pub year: i32,
-    #[serde(default)]
-    pub month: u32,
-    #[serde(default)]
-    pub day: u32,
-    #[serde(default)]
-    pub hour: u32,
-    #[serde(default)]
-    pub minute: u32,
-    #[serde(default)]
-    pub second: u32,
-    #[serde(default)]
-    pub tz_before_gmt: bool,
-    #[serde(default)]
-    pub tz_hour: i32,
-    #[serde(default)]
-    pub tz_minute: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ContentTypeDto {
-    #[serde(default)]
-    pub c_type: String,
-    #[serde(default)]
-    pub c_subtype: Option<String>,
-    #[serde(default)]
-    pub attributes: Vec<ContentTypeAttributeDto>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ContentTypeAttributeDto {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub value: Option<String>,
+    pub size: Option<i64>,
 }
 
 // ── `attachment list/download --json` (plan §15, Phase 8) ────────────────
@@ -316,26 +220,26 @@ pub(crate) struct AttachmentRowDto {
     pub path: Option<String>,
 }
 
-/// Part bodies are externally tagged too: decoded text, HTML, or raw
-/// binary (a JSON number array). Nested multipart indexes and any future
-/// body shape fall through to the `Other` catch-all, so an unknown body
-/// never fails the whole message.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum BodyDto {
-    Known(KnownBody),
-    /// Catch-all for body kinds Tmail does not interpret. Constructed by
-    /// the untagged serde fallback; the payload is deliberately ignored.
-    #[allow(
-        dead_code,
-        reason = "serde untagged catch-all; payload unread by design"
-    )]
-    Other(serde_json::Value),
+/// One per-item failure in the v3 `errors` array (a partial listing or
+/// write). The stable `code` is the actionable part; `error` is prose.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ItemErrorDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) enum KnownBody {
-    Text(String),
-    Html(String),
-    Binary(Vec<u8>),
+impl ItemErrorDto {
+    /// A one-line diagnostic for logs and summaries.
+    pub(crate) fn summary(&self) -> String {
+        match (&self.id, &self.code) {
+            (Some(id), Some(code)) => format!("{id}: {code}: {}", self.error),
+            (None, Some(code)) => format!("{code}: {}", self.error),
+            (Some(id), None) => format!("{id}: {}", self.error),
+            (None, None) => self.error.clone(),
+        }
+    }
 }

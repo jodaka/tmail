@@ -1,19 +1,368 @@
 {
   "$defs": {
+    "ErrorCode": {
+      "description": "The stable codes, each serialised in kebab-case.\n\nDeclared in every build, the pimdir ones included, so the\n`himalaya-error` schema a caller reads does not change with the\nbackends compiled in.",
+      "oneOf": [
+        {
+          "const": "body-pending",
+          "description": "The message is listed but its body is not local yet: a sync will\nbring it, so the caller waits rather than reports a loss.",
+          "type": "string"
+        },
+        {
+          "const": "message-too-complex",
+          "description": "The message is nested too deep or holds too many parts or header\nlines to be read whole, so it is refused rather than read in part.",
+          "type": "string"
+        },
+        {
+          "const": "stdin-taken",
+          "description": "The command would read its input off stdin inside a session, where\nstdin carries the commands: pass it as an argument or a file path.",
+          "type": "string"
+        },
+        {
+          "const": "attachment-too-large",
+          "description": "An attachment exceeds the server's `--max-attachment-size`, refused\nbefore being decoded or encoded: nothing was done.",
+          "type": "string"
+        },
+        {
+          "const": "attachment-invalid",
+          "description": "An inline attachment is malformed (no file name, both or neither of\n`data` and `text`, bad base64 or MIME type): nothing was composed.",
+          "type": "string"
+        },
+        {
+          "const": "search-invalid",
+          "description": "The search query does not parse: nothing was searched.",
+          "type": "string"
+        },
+        {
+          "const": "search-unsupported",
+          "description": "The search query holds a clause the backend cannot search:\nnothing was searched, no clause dropped.",
+          "type": "string"
+        },
+        {
+          "const": "capability-missing",
+          "description": "The backend does not serve the verb or the option asked: nothing was\ndone. The message names the capability and what serves it instead.",
+          "type": "string"
+        },
+        {
+          "const": "mailbox-not-found",
+          "description": "The mailbox named does not exist: nothing was done.",
+          "type": "string"
+        },
+        {
+          "const": "mailbox-duplicate",
+          "description": "The mailbox exists already (listed, queued for creation, or so the\nserver answered): nothing was created nor staged.",
+          "type": "string"
+        },
+        {
+          "const": "message-not-found",
+          "description": "A message id given is not in the mailbox: an item error beside what\nwas done, or the failure of a command reading that one message.",
+          "type": "string"
+        },
+        {
+          "const": "message-unreadable",
+          "description": "The backend answered for a message the client could not read: an\nitem error, or the failure of a command reading that one message.",
+          "type": "string"
+        },
+        {
+          "const": "mailbox-unreadable",
+          "description": "A mailbox was listed but could not be read, its counts included.",
+          "type": "string"
+        },
+        {
+          "const": "thread-not-found",
+          "description": "A JMAP thread id given is not one the server holds: an item error\nof `jmap thread get`.",
+          "type": "string"
+        },
+        {
+          "const": "identity-not-found",
+          "description": "A JMAP identity id given is not one the server holds: an item\nerror of `jmap identity get`.",
+          "type": "string"
+        },
+        {
+          "const": "submission-not-found",
+          "description": "A JMAP email submission id given is not one the server holds: an\nitem error of `jmap submission get` and `query`.",
+          "type": "string"
+        },
+        {
+          "const": "permission-denied",
+          "description": "The server refused the item, or the command, to the account.",
+          "type": "string"
+        },
+        {
+          "const": "quota-exceeded",
+          "description": "The write would exceed the account's quota.",
+          "type": "string"
+        },
+        {
+          "const": "rate-limited",
+          "description": "The server still throttled the item after the retries.",
+          "type": "string"
+        },
+        {
+          "const": "recipient-refused",
+          "description": "The server refused a recipient, so the message reached nobody.",
+          "type": "string"
+        },
+        {
+          "const": "store-version",
+          "description": "The pimdir store has another format version: upgrade Himalaya, or\nsync the store out with its engine and set it aside.",
+          "type": "string"
+        },
+        {
+          "const": "store-uncreated",
+          "description": "The pimdir store has no schema yet: its sync engine creates it.",
+          "type": "string"
+        },
+        {
+          "const": "store-foreign",
+          "description": "The database at the pimdir root is not a pimdir store: another\nprogram wrote it.",
+          "type": "string"
+        },
+        {
+          "const": "store-corrupt",
+          "description": "The pimdir store's version records disagree, or its schema is not\nthe one its draft declares.",
+          "type": "string"
+        },
+        {
+          "const": "store-not-current",
+          "description": "The pimdir store holds no schema yet, and the verb creates none:\nits sync engine creates it.",
+          "type": "string"
+        },
+        {
+          "const": "store-hash-algo",
+          "description": "The pimdir store names its bodies with a hash Himalaya does not\ncompute.",
+          "type": "string"
+        },
+        {
+          "const": "sync-version",
+          "description": "The pimdir store's sync state was written by another version of\nits sync engine.",
+          "type": "string"
+        },
+        {
+          "const": "store-busy",
+          "description": "Another writer holds the pimdir write lock, or an mbox dotlock or\nfcntl lock past `mbox.lock.timeout`. Retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-owned",
+          "description": "A sync owns the pimdir store: retry once it ends.",
+          "type": "string"
+        },
+        {
+          "const": "store-staging",
+          "description": "A producer is staging a body in the pimdir store: retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-in-flight",
+          "description": "A pimdir store verb is between two of its chunks: retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-exposed",
+          "description": "The pimdir store is a link, or another user can read or write it:\nrestrict it to its user.",
+          "type": "string"
+        },
+        {
+          "const": "store-reset",
+          "description": "The pimdir store is not the one that answered the queue row's\nhandle, a copy restored since: nothing was done with the row.",
+          "type": "string"
+        },
+        {
+          "const": "source-empty",
+          "description": "The pimdir store was bound to an empty source id, which no row\nmay hold: nothing was done.",
+          "type": "string"
+        },
+        {
+          "const": "lock-replaced",
+          "description": "The lock file of the pimdir store was removed or replaced under a\nwrite: nothing was written. Retry.",
+          "type": "string"
+        },
+        {
+          "const": "item-duplicate",
+          "description": "The mailbox already holds the message, or has its creation\nqueued: nothing was staged.",
+          "type": "string"
+        },
+        {
+          "const": "flag-invalid",
+          "description": "The pimdir store cannot hold the flag: empty, or holding a space, a\ncontrol or a non-ASCII character. Nothing was staged.",
+          "type": "string"
+        },
+        {
+          "const": "action-malformed",
+          "description": "The pimdir action's payload is malformed: nothing was staged.",
+          "type": "string"
+        },
+        {
+          "const": "conflict-unread",
+          "description": "The pimdir conflict holds a body nobody has read: fetch it first.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported",
+          "description": "A source of the pimdir store does not support the write: nothing\nwas staged.",
+          "type": "string"
+        },
+        {
+          "const": "no-performer",
+          "description": "No source of the pimdir store can perform the intent.",
+          "type": "string"
+        },
+        {
+          "const": "ambiguous-performer",
+          "description": "Several sources of the pimdir store can perform the intent and\nnone is chosen.",
+          "type": "string"
+        },
+        {
+          "const": "index-missing",
+          "description": "The pimdir store has no search index yet: its sync engine builds\nit.",
+          "type": "string"
+        },
+        {
+          "const": "index-outdated",
+          "description": "The pimdir search index was built by another version: its sync\nengine rebuilds it.",
+          "type": "string"
+        },
+        {
+          "const": "index-version",
+          "description": "The pimdir search index is of another version or shape: its sync\nengine rebuilds one of an earlier version, and leaves any other.",
+          "type": "string"
+        },
+        {
+          "const": "index-zone-unknown",
+          "description": "The zone the pimdir search index reads floating times in is not\nan IANA zone.",
+          "type": "string"
+        },
+        {
+          "const": "index-fts5-missing",
+          "description": "The SQLite Himalaya links lacks what the pimdir search index\nneeds (FTS5, 3.43 or later).",
+          "type": "string"
+        },
+        {
+          "const": "query-refused",
+          "description": "The pimdir search query is malformed or names an unknown field or\nvalue: nothing was searched.",
+          "type": "string"
+        },
+        {
+          "const": "query-unanswerable",
+          "description": "The pimdir search index could not answer an accepted query, an\nimplementation fault.",
+          "type": "string"
+        },
+        {
+          "const": "tag-refused",
+          "description": "The pimdir tag names no flag, or adds and removes one flag:\nnothing was staged.",
+          "type": "string"
+        },
+        {
+          "const": "store-account-ambiguous",
+          "description": "The pimdir store holds several accounts of mail and\n`pimdir.account` names none: nothing was read.",
+          "type": "string"
+        },
+        {
+          "const": "store-account-unknown",
+          "description": "The pimdir store holds no collection of the account\n`pimdir.account` names: nothing was read.",
+          "type": "string"
+        },
+        {
+          "const": "row-not-found",
+          "description": "No pimdir queue row of the account has the id given: nothing was\ncancelled.",
+          "type": "string"
+        },
+        {
+          "const": "confirmation-required",
+          "description": "The command asks to confirm, and no terminal can answer: pass\n`--yes`. Nothing was done.",
+          "type": "string"
+        },
+        {
+          "const": "page-token-invalid",
+          "description": "The page token is not one the command printed: nothing was listed.",
+          "type": "string"
+        },
+        {
+          "const": "account-missing",
+          "description": "No account has the name `-a` gives (`default` among them, a name\nlike any other).",
+          "type": "string"
+        },
+        {
+          "const": "account-default-missing",
+          "description": "No account is marked default, and `-a` names none.",
+          "type": "string"
+        },
+        {
+          "const": "account-default-several",
+          "description": "Several accounts are marked default, and `-a` names none.",
+          "type": "string"
+        },
+        {
+          "const": "backend-not-built",
+          "description": "The account's backend is one this build leaves out: rebuild with\nthe cargo feature the message names.",
+          "type": "string"
+        }
+      ]
+    },
+    "ItemError": {
+      "description": "The error of one item a command could not list or act on.",
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The stable code of the failure, `null` when none was given."
+        },
+        "error": {
+          "description": "The outermost error message.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The item's id as the command prints ids, `null` when unknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources": {
+          "description": "The messages of the causes, outermost first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "code",
+        "error",
+        "sources"
+      ],
+      "type": "object"
+    },
     "Mailbox": {
-      "description": "A mailbox (a.k.a. folder).\n\nStrict least-common-denominator shape: only fields that are\nfirst-class in every protocol the CLI targets (IMAP, JMAP, Maildir,\nm2dir). Protocol-specific data (IMAP delimiter and SPECIAL-USE\nattributes, JMAP role and rights, Maildir path, …) is intentionally\nabsent; for these, use the protocol-specific subcommands.",
+      "description": "A mailbox, also known as a folder.\n\nWhat is not first-class in every protocol (an IMAP delimiter, a Maildir\npath) goes through the protocol-specific subcommands instead. The role\nis optional, so a backend without one still fits.",
       "properties": {
         "id": {
-          "description": "Backend-specific identifier.\n\nJMAP exposes a real opaque ID; for IMAP, Maildir and m2dir this\nis the same as [`Self::name`]. Use this when issuing follow-up\ncommands that refer to the mailbox.",
+          "description": "The identifier a follow-up command names the mailbox by.\n\nJMAP exposes an opaque id of its own, where IMAP and Maildir\nrepeat `name`.",
           "type": "string"
         },
         "name": {
-          "description": "Human-readable mailbox name.",
+          "description": "The human-readable name.",
           "type": "string"
+        },
+        "role": {
+          "default": null,
+          "description": "The special-use role, from the backend or a `mailbox.alias.<role>`\nentry, `null` when neither names one.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "total": {
           "default": null,
-          "description": "Total number of messages, when the caller requested counts.\n`None` when the backend was not asked or cannot answer cheaply.",
+          "description": "Total message count, `null` when counts were not asked for or the\nbackend cannot answer cheaply.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -23,7 +372,7 @@
         },
         "unread": {
           "default": null,
-          "description": "Number of unread messages, when the caller requested counts.\n`None` when the backend was not asked or cannot answer cheaply.",
+          "description": "Unread message count, `null` on the same terms as `total`.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -34,15 +383,27 @@
       },
       "required": [
         "id",
-        "name"
+        "name",
+        "role",
+        "total",
+        "unread"
       ],
       "type": "object"
     }
   },
+  "$id": "https://pimalaya.org/schemas/himalaya/v3/himalaya-mailbox-list.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Table of mailbox rows rendered to the terminal or as JSON.",
+  "description": "The `mailbox list` output, the mailboxes of the account.",
   "properties": {
+    "errors": {
+      "description": "The error of each mailbox the account could not read, in the\norder met.",
+      "items": {
+        "$ref": "#/$defs/ItemError"
+      },
+      "type": "array"
+    },
     "mailboxes": {
+      "description": "The mailboxes, in the order the backend returned them.",
       "items": {
         "$ref": "#/$defs/Mailbox"
       },
@@ -50,8 +411,9 @@
     }
   },
   "required": [
-    "mailboxes"
+    "mailboxes",
+    "errors"
   ],
-  "title": "Mailboxes",
+  "title": "MailboxListOutput",
   "type": "object"
 }

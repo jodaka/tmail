@@ -1,10 +1,12 @@
 //! Tmail-owned configuration (plan §17).
 //!
-//! One canonical TOML file is shared with Himalaya (ADR 0001 finding 13:
-//! himalaya 2.1.0 tolerates the unknown `[tmail]` root table). Tmail reads its
-//! own `[tmail]` section plus the selected account's `mailbox.alias` table,
-//! which the backend adapter uses to resolve mailbox roles (ADR 0001: the
-//! UI never guesses folder names).
+//! Himalaya 3 refuses unknown configuration keys, so tmail no longer shares
+//! one TOML file with it. Tmail reads its own `[tmail]` section from its own
+//! file (`~/.config/tmail/config.toml` by default) and the selected account
+//! plus its `mailbox.alias` table from the Himalaya account file, which the
+//! backend adapter forwards with `-c` to resolve mailbox roles (ADR 0001:
+//! the UI never guesses folder names). Legacy shared files are migrated
+//! with `tmail --migrate` (see [`migrate`]).
 //!
 //! Loading is forgiving in shape (an invalid value falls back to its
 //! default so the app can still run) but never silent: every detected
@@ -17,6 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub mod migrate;
 pub mod write;
 
 use crate::domain::draft::DEFAULT_AUTOSAVE_DELAY_MS;
@@ -283,8 +286,18 @@ pub fn list_accounts(path: &Path) -> Vec<AccountEntry> {
 /// the per-app oddball keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Config file forwarded to himalaya with `-c`, when one was resolved.
+    /// Himalaya config file forwarded with `-c`, when one was resolved.
+    /// It carries the `[accounts.*]` blocks only; tmail-owned settings
+    /// live in [`Config::tmail_path`].
     pub path: Option<PathBuf>,
+    /// Every Himalaya config layer to forward as `-c`, lowest precedence
+    /// first (Himalaya 3 deep-merges them). Empty when none exists and no
+    /// `[tmail].himalaya_config` is set.
+    pub himalaya_paths: Vec<PathBuf>,
+    /// Tmail's own config file (`~/.config/tmail/config.toml` by
+    /// default), holding the `[tmail…]` tables. It is never forwarded to
+    /// Himalaya.
+    pub tmail_path: Option<PathBuf>,
     /// `[tmail].account`: the himalaya account Tmail drives. `None` lets
     /// himalaya pick its default account (and disables alias-based role
     /// resolution, which is per-account).
@@ -439,6 +452,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             path: None,
+            himalaya_paths: Vec::new(),
+            tmail_path: None,
             account: None,
             aliases: HashMap::new(),
             account_email: None,
@@ -476,11 +491,17 @@ impl Default for Config {
     }
 }
 
+/// The command the startup refusal names when a legacy shared config is
+/// still in place. `main` keeps the matching issue visible even under
+/// `--configure`, where other configuration problems are the wizard's job.
+pub const MIGRATE_HINT: &str = "tmail --migrate";
+
 impl Config {
-    /// Load the configuration: the CLI path wins, then `TMAIL_CONFIG`, then
-    /// the well-known himalaya config locations. A file that exists but
-    /// cannot be parsed still pins `path` (himalaya must receive `-c` and
-    /// will report the real problem) while Tmail itself runs on defaults —
+    /// Load the configuration from the two files tmail reads: its own
+    /// settings file (the CLI path, then `TMAIL_CONFIG`, then the XDG
+    /// location) and the Himalaya account file (`[tmail].himalaya_config`,
+    /// else the well-known Himalaya locations). A file that exists but
+    /// cannot be parsed still pins its path while Tmail runs on defaults —
     /// and the parse failure is reported as an issue.
     pub fn load_with_issues(cli_path: Option<&Path>) -> (Self, LoadIssues) {
         Self::load_with_account_override(cli_path, None)
@@ -496,27 +517,61 @@ impl Config {
         cli_path: Option<&Path>,
         account_override: Option<&str>,
     ) -> (Self, LoadIssues) {
-        let path = resolve_path(cli_path);
-        let Some(path) = path else {
-            return (Config::default(), LoadIssues::default());
+        let mut issues = LoadIssues::default();
+        let (tmail_path, _) = resolve_tmail_path(cli_path);
+
+        let tmail_doc = read_doc(tmail_path.as_deref(), "tmail config", &mut issues);
+        let himalaya_paths = match configured_himalaya_path(tmail_doc.as_ref()) {
+            Some(path) => vec![path],
+            None => existing_himalaya_paths(),
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => parse_with_account(&text, Some(path), account_override),
-            Err(err) => {
-                let mut issues = LoadIssues::default();
-                issues.push(format!(
-                    "config file {} could not be read: {err}",
-                    path.display()
-                ));
-                (
-                    Config {
-                        path: Some(path),
-                        ..Config::default()
-                    },
-                    issues,
-                )
+
+        // Himalaya 3 deep-merges every layer, lowest precedence first, so
+        // the account tmail resolves may be spread over several files.
+        // Read them in order and merge; report a broken layer but keep
+        // the others.
+        let mut himalaya_doc: Option<toml::Value> = None;
+        let mut legacy: Option<&Path> = None;
+        for path in &himalaya_paths {
+            let Some(doc) = read_doc(Some(path), "Himalaya config", &mut issues) else {
+                continue;
+            };
+            if doc.get("tmail").is_some() && legacy.is_none() {
+                legacy = Some(path.as_path());
+            }
+            match &mut himalaya_doc {
+                Some(base) => merge_toml(base, doc),
+                None => himalaya_doc = Some(doc),
             }
         }
+
+        // Himalaya 3 refuses the `[tmail]` key, and a still-shared file
+        // means the user has settings tmail would otherwise silently
+        // ignore: refuse with the one command that fixes it.
+        let legacy = legacy.or_else(|| {
+            tmail_doc
+                .as_ref()
+                .filter(|doc| doc.get("tmail").is_some() && doc.get("accounts").is_some())
+                .and(tmail_path.as_deref())
+        });
+        if let Some(path) = legacy {
+            issues.push(format!(
+                "the configuration at {} still holds a [tmail] table, which Himalaya 3 \
+                 refuses; move it to tmail's own config with `{MIGRATE_HINT} {}`",
+                path.display(),
+                path.display()
+            ));
+        }
+
+        let (config, mut parsed) = parse_docs(
+            tmail_doc.as_ref(),
+            himalaya_doc.as_ref(),
+            tmail_path,
+            himalaya_paths,
+            account_override,
+        );
+        issues.append(&mut parsed);
+        (config, issues)
     }
 
     /// Load with the startup issues discarded (tests).
@@ -525,25 +580,104 @@ impl Config {
     }
 }
 
-/// Resolve the config file path. An explicitly provided path (CLI arg or
-/// `TMAIL_CONFIG`) is used even when missing so the real error surfaces; the
-/// well-known defaults are only used when they exist.
-fn resolve_path(cli_path: Option<&Path>) -> Option<PathBuf> {
+/// Whether the tmail config path was named explicitly (CLI argument or
+/// `TMAIL_CONFIG`). Only those are read when missing: an absent default
+/// candidate simply means tmail has no settings file yet.
+fn resolve_tmail_path(cli_path: Option<&Path>) -> (Option<PathBuf>, bool) {
     if let Some(path) = cli_path {
-        return Some(path.to_path_buf());
+        return (Some(path.to_path_buf()), true);
     }
     if let Some(path) = std::env::var_os("TMAIL_CONFIG") {
-        return Some(PathBuf::from(path));
+        return (Some(PathBuf::from(path)), true);
     }
-    default_candidates().into_iter().find(|p| p.exists())
+    (tmail_candidates().into_iter().find(|p| p.exists()), false)
 }
 
-/// The path the configuration wizard saves to (ADR 0003 §3.1): the same
-/// resolution order as [`resolve_path`], with one addition — when nothing
-/// resolves, the first well-known candidate is returned even though it does
-/// not exist yet (the wizard creates it with mode 0600).
-pub fn default_save_path(cli_path: Option<&Path>) -> Option<PathBuf> {
-    resolve_path(cli_path).or_else(|| default_candidates().into_iter().next())
+/// The path the configuration wizard saves accounts to (ADR 0003 §3.1):
+/// the resolved Himalaya config, or the first well-known candidate when
+/// none exists yet (the wizard creates it with mode 0600).
+pub fn default_himalaya_save_path(config: &Config) -> Option<PathBuf> {
+    config
+        .path
+        .clone()
+        .or_else(|| himalaya_layer_paths().into_iter().next())
+}
+
+/// The path tmail's own config is saved to by `--migrate`: the resolved or
+/// explicit tmail path, else the first well-known candidate even though it
+/// does not exist yet.
+pub fn default_tmail_save_path(cli_path: Option<&Path>) -> Option<PathBuf> {
+    resolve_tmail_path(cli_path)
+        .0
+        .or_else(|| tmail_candidates().into_iter().next())
+}
+
+/// The Himalaya config file that exists, if any: what `--migrate` reads
+/// when no path is given (the lowest-precedence layer; a `[tmail]` table
+/// in another layer is named by the startup refusal so the user can pass
+/// that path instead).
+pub fn existing_himalaya_path() -> Option<PathBuf> {
+    let paths = existing_himalaya_paths();
+    paths
+        .iter()
+        .find(|path| file_holds_tmail_table(path))
+        .cloned()
+        .or_else(|| paths.into_iter().next())
+}
+
+/// Whether the config file at `path` still carries a legacy `[tmail]`
+/// table (unreadable or unparsable files report `false`: the loader
+/// reports those separately).
+fn file_holds_tmail_table(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .is_some_and(|doc| doc.get("tmail").is_some())
+}
+
+/// Every existing Himalaya layer, lowest precedence first.
+pub fn existing_himalaya_paths() -> Vec<PathBuf> {
+    himalaya_layer_paths()
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect()
+}
+
+/// Whether any of the given Himalaya layers holds at least one account.
+pub fn accounts_present_in(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| accounts_present(path))
+}
+
+/// Read and parse one config file. A missing default candidate is not an
+/// issue (there is simply no file yet); a missing explicit path, an
+/// unreadable file, and invalid TOML are reported with the file's role
+/// (`tmail config` / `Himalaya config`) so the user knows which file to
+/// fix. `None` when there is no usable document.
+fn read_doc(path: Option<&Path>, role: &str, issues: &mut LoadIssues) -> Option<toml::Value> {
+    let path = path?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            issues.push(format!(
+                "{role} {} could not be read: {err}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    match toml::from_str::<toml::Value>(&text) {
+        Ok(doc) => Some(doc),
+        Err(err) => {
+            // The error text can quote a fragment of the offending line;
+            // run it through the sanitizer so a secret can never surface.
+            issues.push(format!(
+                "{role} {} is not valid TOML: {}",
+                path.display(),
+                sanitize(&err.to_string())
+            ));
+            None
+        }
+    }
 }
 
 /// Whether the config file at `path` holds at least one account
@@ -563,26 +697,120 @@ pub fn accounts_present(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Well-known himalaya config locations, in preference order. Only paths
-/// that exist are candidates.
-fn default_candidates() -> Vec<PathBuf> {
+/// Tmail's own config locations, in preference order: `$XDG_CONFIG_HOME`
+/// first, then the XDG default, then the platform user-config directory
+/// (what the `dirs` conventions resolve on macOS and Windows).
+fn tmail_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("tmail/config.toml"));
+    }
     let Some(home) = crate::domain::paths::home_dir() else {
-        return Vec::new();
+        return candidates;
     };
-    let mut candidates = vec![home.join(".config/himalaya/config.toml")];
+    candidates.push(home.join(".config/tmail/config.toml"));
     if cfg!(target_os = "macos") {
-        candidates.push(home.join("Library/Application Support/himalaya/config.toml"));
+        candidates.push(home.join("Library/Application Support/tmail/config.toml"));
     } else if cfg!(windows) {
-        // What the `dirs` conventions (and thus himalaya) resolve
-        // `%APPDATA%` to.
-        candidates.push(home.join("AppData/Roaming/himalaya/config.toml"));
+        candidates.push(home.join("AppData/Roaming/tmail/config.toml"));
     }
     candidates
 }
 
-/// Parse the shared TOML into a [`Config`], tolerating any Himalaya content.
-/// Unknown tables are skipped; a malformed file yields defaults plus the
-/// path (never a hard failure in Phase 2).
+/// The Himalaya config layers, lowest precedence first, deduplicated:
+/// the platform user-config directory (what the `dirs` conventions and
+/// thus the Himalaya CLI resolve), the XDG `~/.config` path, and the
+/// `~/.himalayarc` override. Himalaya 3 deep-merges every existing layer.
+pub(crate) fn himalaya_layer_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = platform_config_dir() {
+        paths.push(dir.join("himalaya/config.toml"));
+    }
+    if let Some(home) = crate::domain::paths::home_dir() {
+        paths.push(home.join(".config/himalaya/config.toml"));
+        paths.push(home.join(".himalayarc"));
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    paths
+        .into_iter()
+        .filter(|path| {
+            let normalized = normalize_path(path);
+            if seen.contains(&normalized) {
+                false
+            } else {
+                seen.push(normalized);
+                true
+            }
+        })
+        .collect()
+}
+
+/// The platform user-config directory, matching the `dirs` conventions
+/// the Himalaya CLI uses: `~/Library/Application Support` on macOS,
+/// `$XDG_CONFIG_HOME` or `~/.config` on the other Unixes, `%APPDATA%` on
+/// Windows.
+fn platform_config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return crate::domain::paths::home_dir()
+            .map(|home| home.join("Library/Application Support"));
+    }
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+    }
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::domain::paths::home_dir().map(|home| home.join(".config")))
+}
+
+/// A path made comparable: canonical when it exists, absolute otherwise.
+fn normalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Deep-merge `overlay` onto `base`: tables merge key by key, every other
+/// value is replaced. This mirrors the Himalaya CLI's own layer merge and
+/// never reorders the base's keys.
+fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base), toml::Value::Table(overlay)) => {
+            for (key, value) in overlay {
+                match base.get_mut(&key) {
+                    Some(slot) => merge_toml(slot, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay,
+    }
+}
+
+/// The `[tmail].himalaya_config` path, when the tmail file names one. A
+/// leading `~` is expanded here (never through a shell); a missing path is
+/// still returned so the backend forwards it and the real error surfaces.
+fn configured_himalaya_path(tmail_doc: Option<&toml::Value>) -> Option<PathBuf> {
+    let raw = tmail_doc?
+        .get("tmail")?
+        .get("himalaya_config")?
+        .as_str()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(expand_home(&path).unwrap_or(path))
+}
+
+/// Parse the shared TOML into a [`Config`], tolerating any Himalaya
+/// content. Kept for tests and the wizard's validation, which build a
+/// single document carrying both the `[tmail]` and `[accounts]` tables;
+/// production loading goes through [`parse_docs`] and two files.
 pub fn parse(text: &str, path: Option<PathBuf>) -> Config {
     parse_with_issues(text, path).0
 }
@@ -659,15 +887,16 @@ pub fn parse_with_issues(text: &str, path: Option<PathBuf>) -> (Config, LoadIssu
 /// `Some(name)` overrides `[tmail].account` before the default-account
 /// fallback, so the alias/email/display-name resolution targets the
 /// account the switcher confirmed.
+///
+/// The single `text` is parsed as both documents: this keeps the wizard's
+/// post-write validation and the parser tests working on a legacy-shaped
+/// file. Production loading goes through [`parse_docs`] with the two real
+/// files.
 pub fn parse_with_account(
     text: &str,
     path: Option<PathBuf>,
     account_override: Option<&str>,
 ) -> (Config, LoadIssues) {
-    let mut config = Config {
-        path,
-        ..Config::default()
-    };
     let mut issues = LoadIssues::default();
     let doc = match toml::from_str::<toml::Value>(text) {
         Ok(doc) => doc,
@@ -678,10 +907,49 @@ pub fn parse_with_account(
                 "config file is not valid TOML: {}",
                 sanitize(&err.to_string())
             ));
+            let config = Config {
+                path: path.clone(),
+                himalaya_paths: path.clone().into_iter().collect(),
+                tmail_path: path,
+                ..Config::default()
+            };
             return (config, issues);
         }
     };
-    let tmail = doc.get("tmail");
+    let (config, mut parsed) = parse_docs(
+        Some(&doc),
+        Some(&doc),
+        path.clone(),
+        path.into_iter().collect(),
+        account_override,
+    );
+    issues.append(&mut parsed);
+    (config, issues)
+}
+
+/// Parse the two documents a split configuration yields: the `[tmail]`
+/// options from tmail's own file, and accounts, identity, aliases and the
+/// root signature fallbacks from the Himalaya file. `None` on either side
+/// keeps its defaults.
+fn parse_docs(
+    tmail_doc: Option<&toml::Value>,
+    himalaya_doc: Option<&toml::Value>,
+    tmail_path: Option<PathBuf>,
+    himalaya_paths: Vec<PathBuf>,
+    account_override: Option<&str>,
+) -> (Config, LoadIssues) {
+    // A missing document is an empty table, so the walkers below stay
+    // uniform.
+    let empty = toml::Value::Table(toml::Table::new());
+    let himalaya = himalaya_doc.unwrap_or(&empty);
+    let mut config = Config {
+        path: himalaya_paths.first().cloned(),
+        himalaya_paths,
+        tmail_path,
+        ..Config::default()
+    };
+    let mut issues = LoadIssues::default();
+    let tmail = tmail_doc.and_then(|doc| doc.get("tmail"));
 
     if let Some(account) = tmail
         .and_then(|tmail| tmail.get("account"))
@@ -722,7 +990,7 @@ pub fn parse_with_account(
     parse_status_timeout(tmail, &mut config, &mut issues);
     parse_notifications(tmail, &mut config, &mut issues);
     parse_cache_limits(tmail, &mut config, &mut issues);
-    parse_signature_defaults(&doc, &mut config, &mut issues);
+    parse_signature_defaults(himalaya, &mut config, &mut issues);
 
     // Without `[tmail].account`, drive the account himalaya itself would
     // pick (no `-a` is forwarded): the one marked `default = true`, else
@@ -730,10 +998,10 @@ pub fn parse_with_account(
     // stays dark until this matches (real-config finding: a `default =
     // true` Gmail account with mailbox aliases resolved nothing).
     if config.account.is_none() {
-        config.account = default_account(&doc);
+        config.account = default_account(himalaya);
     }
     if let Some(account) = config.account.as_deref() {
-        let entries = doc
+        let entries = himalaya
             .get("accounts")
             .and_then(|accounts| accounts.get(account));
         let exists = entries.is_some();
@@ -744,16 +1012,16 @@ pub fn parse_with_account(
                 "[tmail].account"
             };
             issues.push(format!(
-                "{selector} selects {account:?} but [accounts.{account}] does not exist"
+                "{selector} selects {account:?} but [accounts.{account}] does not exist in the Himalaya config"
             ));
         }
-        config.aliases = aliases_for(&doc, account, &mut issues);
-        config.account_email = account_field(&doc, account, "email", &mut issues);
-        config.account_display_name = account_field(&doc, account, "display-name", &mut issues);
-        if let Some(signature) = account_field(&doc, account, "signature", &mut issues) {
+        config.aliases = aliases_for(himalaya, account, &mut issues);
+        config.account_email = account_field(himalaya, account, "email", &mut issues);
+        config.account_display_name = account_field(himalaya, account, "display-name", &mut issues);
+        if let Some(signature) = account_field(himalaya, account, "signature", &mut issues) {
             config.account_signature = Some(signature);
         }
-        if let Some(delimiter) = account_field(&doc, account, "signature-delim", &mut issues) {
+        if let Some(delimiter) = account_field(himalaya, account, "signature-delim", &mut issues) {
             config.signature_delim = delimiter;
         }
     }
@@ -2629,5 +2897,168 @@ mod keybinding_tests {
         let (config, issues) = parse_with_issues("[tmail]\nmouse = true\n", None);
         assert!(issues.is_empty());
         assert!(config.keybindings.is_empty());
+    }
+
+    #[test]
+    fn split_documents_keep_options_and_accounts_apart() {
+        let tmail_doc: toml::Value = toml::from_str(
+            r#"
+            [tmail]
+            account = "work"
+            mouse = true
+            himalaya_config = "~/mail/himalaya.toml"
+            "#,
+        )
+        .unwrap();
+        let himalaya_doc: toml::Value = toml::from_str(
+            r#"
+            signature = "Root sig"
+            signature-delim = "~~~\n"
+
+            [accounts.work]
+            email = "w@example.net"
+            display-name = "Work"
+
+            [accounts.work.mailbox.alias]
+            inbox = "INBOX"
+            "#,
+        )
+        .unwrap();
+
+        let (config, issues) = parse_docs(
+            Some(&tmail_doc),
+            Some(&himalaya_doc),
+            Some(PathBuf::from("/cfg/tmail.toml")),
+            vec![PathBuf::from("/cfg/himalaya.toml")],
+            None,
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            config.tmail_path.as_deref(),
+            Some(Path::new("/cfg/tmail.toml"))
+        );
+        assert_eq!(
+            config.path.as_deref(),
+            Some(Path::new("/cfg/himalaya.toml"))
+        );
+        assert!(config.mouse);
+        assert_eq!(config.account.as_deref(), Some("work"));
+        assert_eq!(config.account_email.as_deref(), Some("w@example.net"));
+        assert_eq!(config.account_display_name.as_deref(), Some("Work"));
+        assert_eq!(
+            config.aliases.get("inbox").map(String::as_str),
+            Some("INBOX")
+        );
+        // The root signature fallbacks belong to the Himalaya file, like
+        // the accounts they support.
+        assert_eq!(config.account_signature.as_deref(), Some("Root sig"));
+        assert_eq!(config.signature_delim, "~~~\n");
+    }
+
+    #[test]
+    fn a_missing_side_keeps_its_defaults() {
+        let tmail_doc: toml::Value = toml::from_str("[tmail]\nmouse = true\n").unwrap();
+        let (config, issues) = parse_docs(Some(&tmail_doc), None, None, Vec::new(), None);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(config.mouse);
+        assert_eq!(config.account, None);
+        assert!(config.aliases.is_empty());
+    }
+
+    #[test]
+    fn himalaya_layers_deep_merge_lowest_first() {
+        let mut base: toml::Value = toml::from_str(
+            r#"
+            [accounts.a]
+            email = "a@example.org"
+            [accounts.a.mailbox.alias]
+            inbox = "INBOX"
+            "#,
+        )
+        .unwrap();
+        let overlay: toml::Value = toml::from_str(
+            r#"
+            [accounts.a]
+            signature = "Overlay"
+            [accounts.a.mailbox.alias]
+            trash = "Trash"
+            "#,
+        )
+        .unwrap();
+        merge_toml(&mut base, overlay);
+        let account = &base["accounts"]["a"];
+        assert_eq!(account["email"].as_str(), Some("a@example.org"));
+        assert_eq!(account["signature"].as_str(), Some("Overlay"));
+        assert_eq!(account["mailbox"]["alias"]["inbox"].as_str(), Some("INBOX"));
+        assert_eq!(account["mailbox"]["alias"]["trash"].as_str(), Some("Trash"));
+    }
+
+    #[test]
+    fn a_legacy_table_is_detected_in_a_layer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clean = dir.path().join("clean.toml");
+        let legacy = dir.path().join("legacy.toml");
+        std::fs::write(&clean, "[accounts.a]\nemail = \"a@x\"\n").unwrap();
+        std::fs::write(&legacy, "[tmail]\nmouse = true\n").unwrap();
+        assert!(!file_holds_tmail_table(&clean));
+        assert!(file_holds_tmail_table(&legacy));
+        assert!(!file_holds_tmail_table(&dir.path().join("missing.toml")));
+    }
+
+    #[test]
+    fn the_himalaya_layer_list_ends_with_the_rc_file_and_dedupes() {
+        let paths = himalaya_layer_paths();
+        assert!(
+            paths
+                .last()
+                .is_some_and(|path| path.ends_with(".himalayarc")),
+            "{paths:?}"
+        );
+        let mut normalized: Vec<PathBuf> = paths.iter().map(|path| normalize_path(path)).collect();
+        normalized.sort();
+        let count = normalized.len();
+        normalized.dedup();
+        assert_eq!(count, normalized.len(), "layers are deduplicated");
+    }
+
+    #[test]
+    fn a_configured_himalaya_path_is_read_and_expanded() {
+        let doc: toml::Value =
+            toml::from_str("[tmail]\nhimalaya_config = \"~/mail/himalaya.toml\"\n").unwrap();
+        let path = configured_himalaya_path(Some(&doc)).expect("key read");
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.ends_with("mail/himalaya.toml"), "{path:?}");
+        // An absolute path is kept as written.
+        let doc: toml::Value =
+            toml::from_str("[tmail]\nhimalaya_config = \"/etc/himalaya.toml\"\n").unwrap();
+        assert_eq!(
+            configured_himalaya_path(Some(&doc)).as_deref(),
+            Some(Path::new("/etc/himalaya.toml"))
+        );
+        // An empty or non-string value configures nothing.
+        let doc: toml::Value = toml::from_str("[tmail]\nhimalaya_config = \"\"\n").unwrap();
+        assert_eq!(configured_himalaya_path(Some(&doc)), None);
+        let doc: toml::Value = toml::from_str("[tmail]\nhimalaya_config = 3\n").unwrap();
+        assert_eq!(configured_himalaya_path(Some(&doc)), None);
+    }
+
+    #[test]
+    fn an_account_selector_naming_no_himalaya_account_is_reported() {
+        let tmail_doc: toml::Value = toml::from_str("[tmail]\naccount = \"ghost\"\n").unwrap();
+        let himalaya_doc: toml::Value =
+            toml::from_str("[accounts.real]\nemail = \"r@example.org\"\n").unwrap();
+        let (_, issues) = parse_docs(
+            Some(&tmail_doc),
+            Some(&himalaya_doc),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("does not exist in the Himalaya config")),
+            "{issues:?}"
+        );
     }
 }

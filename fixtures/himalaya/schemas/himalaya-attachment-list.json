@@ -1,39 +1,46 @@
 {
   "$defs": {
     "Attachment": {
-      "description": "One row of the `attachments list` / `attachments download` output.",
+      "description": "One row of the `attachment list` and `attachment download` output.",
       "properties": {
+        "contentId": {
+          "description": "The `Content-ID`, without angle brackets, by which an HTML body\nshows the part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "filename": {
-          "description": "Filename from `Content-Disposition: filename=` (or\n`Content-Type: name=`), RFC 2231-decoded. `None` when the\nsource provides no name.",
+          "description": "The RFC 2231-decoded filename, `null` when the part names none.",
           "type": [
             "string",
             "null"
           ]
         },
         "id": {
-          "description": "1-based position of the MIME part in the message's part list, the\nsame id `message read` prints. Sparse (attachments only) and\nstable across the `--inline` filter.",
+          "description": "The 1-based position of the MIME part in the message, the same id\n`message read` prints.",
           "type": "string"
         },
-        "inline": {
-          "description": "`true` when the part carries `Content-Disposition: inline`.",
-          "type": "boolean"
-        },
         "mime": {
-          "description": "MIME type (e.g. `\"application/pdf\"`). `None` when the source\nomits the `Content-Type` header.",
+          "description": "The MIME type, `null` when the part carries no `Content-Type`.",
           "type": [
             "string",
             "null"
           ]
         },
         "path": {
-          "description": "Destination path the bytes were written to (set by\n`attachments download`; `None` for `attachments list`).",
+          "description": "Where the bytes were written, which `attachment download` alone\nfills in, `null` otherwise.",
           "type": [
             "string",
             "null"
           ]
         },
+        "role": {
+          "$ref": "#/$defs/PartRole",
+          "description": "What the part is to a reader, the role `message read` prints."
+        },
         "size": {
-          "description": "Size in bytes of the decoded part body.",
+          "description": "The size of the decoded part body, in bytes.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -41,16 +48,42 @@
       },
       "required": [
         "id",
+        "filename",
+        "mime",
         "size",
-        "inline"
+        "role",
+        "contentId",
+        "path"
       ],
       "type": "object"
+    },
+    "PartRole": {
+      "description": "What a part is to a reader.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "Text of the message: a `text/plain` or `text/html` part that\nnames no file.",
+          "type": "string"
+        },
+        {
+          "const": "inline",
+          "description": "An image the HTML body shows, marked inline or carrying a\n`Content-ID`.",
+          "type": "string"
+        },
+        {
+          "const": "attachment",
+          "description": "Anything else, attached messages included.",
+          "type": "string"
+        }
+      ]
     }
   },
+  "$id": "https://pimalaya.org/schemas/himalaya/v3/himalaya-attachment-list.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Table of attachment rows rendered to the terminal or as JSON.",
+  "description": "The `attachment list` output, the attachments of one message.",
   "properties": {
     "attachments": {
+      "description": "The attachments, in part order.",
       "items": {
         "$ref": "#/$defs/Attachment"
       },
@@ -60,6 +93,6 @@
   "required": [
     "attachments"
   ],
-  "title": "Attachments",
+  "title": "AttachmentListOutput",
   "type": "object"
 }

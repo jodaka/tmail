@@ -226,7 +226,7 @@ fn render_email(frame: &mut Frame<'_>, body: Rect, wizard: &WizardState, theme: 
         column,
         &mut y,
         theme,
-        "sign-in, and saves the account into the shared himalaya config.",
+        "sign-in, and saves the account into the Himalaya config.",
     );
     y += 1;
     // The email field is the screen's only control: it is focused

@@ -4,8 +4,11 @@
 
 **Search:**
 
-- On local Maildir accounts (himalaya `maildir` backend), text search
-  matches nothing: himalaya delegates text filters to the server, and a
-  Maildir has none. Flag filters do work locally (`flag flagged`,
-  `not flag seen`). Listing, reading, flags, and drafts all work on
-  Maildir (covered by `tests/maildir_integration.rs`).
+- On local Maildir accounts (himalaya `maildir` backend), text search is
+  local and **whole-word**: `report` matches `report`, not `reporting`.
+  Use the `repo*` prefix form where you need one. Flag filters work
+  locally too (`is:flagged`, `is:unread`). Listing, reading, flags,
+  attachments, and drafts all work on Maildir (covered by
+  `tests/maildir_integration.rs`).
+- On IMAP/JMAP, text matching follows the server (often a substring);
+  Gmail refuses prefix searches with `search-unsupported`.

@@ -22,7 +22,7 @@ python3 fixtures/smoke/ci_smoke.py --bin target/debug/tmail   # pty smoke (CI ru
 - `fixtures/himalaya/` — sanitized probe fixtures, schemas, seed/sink helpers
 - `fixtures/smoke/` — committed pty smoke: fake himalaya + CI driver
 - `src/backend/` — `MailBackend` trait + Himalaya CLI adapter (DTOs private)
-- `src/config/` — shared one-file configuration (`[tmail]` + aliases)
+- `src/config/` — tmail config plus the Himalaya account resolution, and the legacy-config migration (`--migrate`)
 - `src/input/` — keyboard and mouse → action translation
 - `tests/fake_himalaya.rs` — fake `himalaya` executable for contract tests
 - `tests/backend_contract.rs` — backend contract test suite

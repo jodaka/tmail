@@ -11,11 +11,8 @@
 //! - `himalaya` (or `TMAIL_HIMALAYA`) not on the machine → the test prints
 //!   a skip notice and returns, so the suite stays portable (plan's
 //!   "where supported" wording);
-//! - himalaya 2.2.x implements search locally in every backend, maildir
-//!   included (2.2.0 "added back the search feature"), so text and flag
-//!   filters both match over the temporary Maildir — 2.1.0 (text filters
-//!   delegated to the server, maildir has none) is out of the suite's
-//!   scope.
+//! - Himalaya 3 searches maildir locally (whole-word text, `is:` flags),
+//!   so text and flag filters both match over the temporary Maildir.
 //!
 //! Every test builds its own hermetic environment; nothing outside the
 //! temporary directory is touched.
@@ -33,7 +30,8 @@ use tmail::backend::himalaya::HimalayaCliBackend;
 use tmail::backend::journal::DraftJournal;
 use tmail::backend::{MailBackend, RequestContext};
 use tmail::domain::{
-    DraftAttachment, DraftId, DraftSnapshot, MailboxId, MessageLocator, PageRequest, SearchRequest,
+    AttachmentRequest, DraftAttachment, DraftId, DraftSnapshot, MailboxId, MessageLocator,
+    PageRequest, SearchRequest,
 };
 
 use tokio::runtime::Runtime;
@@ -85,6 +83,8 @@ struct MaildirEnv {
     backend: HimalayaCliBackend,
     inbox_id: MailboxId,
     drafts_id: MailboxId,
+    /// The Maildir root, for tests that seed an extra message.
+    root: PathBuf,
     _dir: TempDir,
 }
 
@@ -181,6 +181,7 @@ impl MaildirEnv {
             inbox_id: find("INBOX"),
             drafts_id: find("Drafts"),
             backend,
+            root,
             _dir: dir,
         })
     }
@@ -258,6 +259,88 @@ fn reading_returns_the_seeded_body_and_headers() {
         message.plain_body.as_deref(),
         Some("Hello from the integration suite.\n")
     );
+}
+
+#[test]
+fn attachment_part_ids_match_the_download() {
+    let Some(env) = env() else { return };
+
+    // Seed a nested message whose PDF is leaf position 5 in the whole
+    // tree (root 1, alternative 2, text 3, html 4, PDF 5), the exact
+    // container-gap numbering the real view reports.
+    let raw = "From: Carol <carol@example.org>\n\
+               To: probe@tmail.local\n\
+               Subject: With attachment\n\
+               Date: Thu, 03 Sep 2026 00:26:02 +0000\n\
+               Message-ID: <attachment-1@tmail.local>\n\
+               MIME-Version: 1.0\n\
+               Content-Type: multipart/mixed; boundary=\"b\"\n\
+               \n\
+               --b\n\
+               Content-Type: multipart/alternative; boundary=\"a\"\n\
+               \n\
+               --a\n\
+               Content-Type: text/plain; charset=utf-8\n\
+               \n\
+               See attached.\n\
+               --a\n\
+               Content-Type: text/html; charset=utf-8\n\
+               \n\
+               <p>See attached.</p>\n\
+               --a--\n\
+               --b\n\
+               Content-Type: application/pdf; name=\"report.pdf\"\n\
+               Content-Disposition: attachment; filename=\"report.pdf\"\n\
+               Content-Transfer-Encoding: base64\n\
+               \n\
+               JVBERi0xLjQK\n\
+               --b--\n";
+    fs::write(env.root.join("INBOX/cur/1700000002.m4.integration:2,"), raw)
+        .expect("seed attachment message");
+
+    let page = block(env.backend.list_messages(
+        ctx(),
+        PageRequest {
+            mailbox_id: env.inbox_id.clone(),
+            offset: 0,
+            limit: 20,
+        },
+    ))
+    .expect("envelope list");
+    let summary = page
+        .items
+        .iter()
+        .find(|item| item.subject == "With attachment")
+        .expect("seeded attachment message listed");
+    let locator = MessageLocator {
+        mailbox: env.inbox_id.clone(),
+        id: summary.id.clone(),
+        message_id: Some(String::from("attachment-1@tmail.local")),
+    };
+
+    let message = block(env.backend.get_message(ctx(), locator.clone())).expect("read");
+    assert_eq!(message.attachments.len(), 1);
+    let attachment = &message.attachments[0];
+    assert_eq!(attachment.name.as_deref(), Some("report.pdf"));
+    assert_eq!(attachment.mime_type.as_deref(), Some("application/pdf"));
+    assert_eq!(attachment.size, Some(9));
+    assert_eq!(
+        attachment.part_id, 5,
+        "leaf ids count the two multipart containers"
+    );
+
+    let dir = TempDir::new().expect("download dir");
+    let saved = block(env.backend.save_attachment(
+        ctx(),
+        AttachmentRequest {
+            locator,
+            part_id: attachment.part_id,
+            filename: None,
+            dir: Some(dir.path().to_path_buf()),
+        },
+    ))
+    .expect("attachment download");
+    assert_eq!(fs::read(saved).expect("saved bytes"), b"%PDF-1.4\n");
 }
 
 #[test]
@@ -396,12 +479,8 @@ fn search_behavior_matches_maildir_capabilities() {
     .expect("empty search must not error");
     assert!(page.items.is_empty(), "no match, no error");
 
-    // Flag filters also apply locally: after starring, a flag-filtered
-    // search finds the message. The query must be written in the bare DSL
-    // token form ("flag flagged"); the backend's normalizer recognizes DSL
-    // queries by exact predicate tokens, so parentheses would make it a
-    // full-text query (which would *also* match here — but the flag
-    // filter is the clause under test).
+    // Legacy filters are translated to the v3 grammar ("flag flagged" →
+    // "is:flagged") and v3 filters pass through; both match locally.
     let locator = env.locator();
     block(env.backend.set_starred(ctx(), locator, true)).expect("star");
 
@@ -418,4 +497,31 @@ fn search_behavior_matches_maildir_capabilities() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].message_id.as_deref(), Some(MESSAGE_ID));
     assert!(page.items[0].is_starred, "the flag itself is carried");
+
+    for query in ["is:flagged", "from:ada", "subject:\"Integration hello\""] {
+        let page = block(env.backend.search_messages(
+            ctx(),
+            SearchRequest {
+                mailbox_id: env.inbox_id.clone(),
+                query: String::from(query),
+                offset: 0,
+                limit: 20,
+            },
+        ))
+        .expect("v3 search");
+        assert_eq!(page.items.len(), 1, "v3 query {query:?}");
+    }
+
+    // A bare multi-word phrase is matched as one quoted value per field.
+    let page = block(env.backend.search_messages(
+        ctx(),
+        SearchRequest {
+            mailbox_id: env.inbox_id.clone(),
+            query: String::from("Integration hello"),
+            offset: 0,
+            limit: 20,
+        },
+    ))
+    .expect("phrase search");
+    assert_eq!(page.items.len(), 1);
 }

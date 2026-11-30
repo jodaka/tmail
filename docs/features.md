@@ -109,35 +109,63 @@ selection is on the focused `[ ] Inbox` toggle itself.
 
 Press `/`, type, press `Enter`. Two query styles:
 
-**Plain words (Gmail-style).** Any text without a filter keyword searches
-sender, subject, and body at once:
+**Plain words (Gmail-style).** Any text without a filter matches sender,
+subject, and body at once:
 
 ```text
 plati
 hello world
 ```
 
-**Filter syntax (himalaya's search DSL).** Queries that use a filter
-keyword pass straight to himalaya, so power filters keep working. Keywords
-are lowercase and take a space (not a colon):
+**Filter syntax.** Himalaya 3 reads the pimdir query language: `field:value`
+terms, quoted phrases, `or`, `not`/`-`, and parentheses:
 
 ```text
-from alice@example.org
-subject invoices
-body "hello world"          # quoted phrases
-from bob and subject report
-(from bob) or (subject report)
-not flag seen
+from:alice@example.org
+subject:invoices
+subject:"weekly report"        # quoted phrases
+body:invoice
+from:bob subject:report        # terms combine with an implicit AND
+(from:bob or to:bob) has:attachment
+not from:spammer
+is:unread
+is:flagged
+has:attachment
+mid:<message-id>
+date:2026-11-14
+date:2026-11-14..
+date:2d
 ```
+
+Legacy (Himalaya 2.x) filters are still accepted and translated:
+
+| Legacy | Equivalent |
+| --- | --- |
+| `from bob`, `to bob`, `cc carol`, `bcc dave` | `from:bob`, `to:bob`, … |
+| `address eve` | `with:eve` |
+| `subject invoices`, `body invoice` | `subject:invoices`, `body:invoice` |
+| `flag seen`, `not flag seen` | `is:read`, `is:unread` |
+| `flag flagged`, `flag answered`, `flag draft` | `is:flagged`, … |
+| `flag <keyword>` | `tag:<keyword>` |
+| `attachment` | `has:attachment` |
+| `message-id <id>` | `mid:<id>` |
+| `date 2026-11-14` | `date:2026-11-14` |
+| `after 2026-11-14`, `before 2026-11-14` | `date:2026-11-15..`, `date:..2026-11-13` (v2 was strict) |
+| `after 2 days ago`, `after 5 hours ago` | `date:2d`, `date:5h` |
+| `before 2 days ago` | `not date:2d` (the complement of the relative window) |
+| `a and b` | `a b` (implicit AND) |
+| `order by date desc\|asc` | `--sort newest-first\|oldest-first` (`v3` flag, not query text) |
+| `order by subject`, `order by from` | `--sort title`, `--sort sender` |
 
 Notes and limitations:
 
-- Filter keywords are **lowercase** and space-separated (`from x`, not
-  `from:x`) — that is himalaya 2.1.0's grammar.
-- There is no all-fields `text` filter; plain words are Tmail's shorthand
-  for `(from "…") or (subject "…") or (body "…")`.
+- Text matching is **whole-word** on Maildir, mbox, and pimdir, and
+  server-defined on IMAP/JMAP. `repo*` is the prefix form (refused by
+  Gmail, which has no prefix search); Tmail does not add it implicitly.
+- A text part and an attachment of the same name are both matched by
+  plain words (Himalaya 3 searches the whole message).
 - See [Known limitations](limitations.md) for backend-specific search
-  caveats (non-ASCII text on IMAP, text search on Maildir).
+  caveats (non-ASCII text on IMAP).
 
 ## Compact windows
 

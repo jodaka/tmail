@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, FixedOffset, TimeZone};
+use chrono::DateTime;
 
 use super::dto;
 use crate::domain::time;
@@ -47,9 +47,9 @@ pub(crate) fn mailboxes(dto: dto::MailboxesDto, aliases: &HashMap<String, String
     folders
 }
 
-/// Map one envelope page into a domain page. The total is unknown from
-/// `envelope list` (ADR 0001 finding 2), and `offset` is the page-aligned
-/// base the adapter actually requested.
+/// Map one envelope page into a domain page. The total comes from the v3
+/// listing (`null` for search and for backends that do not answer it), and
+/// `offset` is the page-aligned base the adapter actually requested.
 pub(crate) fn envelopes(
     dto: dto::EnvelopesDto,
     mailbox_id: MailboxId,
@@ -64,7 +64,7 @@ pub(crate) fn envelopes(
             .collect(),
         offset,
         limit,
-        total: None,
+        total: dto.total.and_then(|total| usize::try_from(total).ok()),
     }
 }
 
@@ -77,15 +77,24 @@ fn map_envelope(dto: dto::EnvelopeDto, mailbox_id: &MailboxId) -> MessageSummary
         to: dto.to.iter().map(address).collect(),
         // Decoded encoded-words can carry CR/LF (ticket 9anh): a list row's
         // subject is display text and reply-seed input, never raw header
-        // text.
-        subject: crate::domain::header_safe_text(&dto.subject),
+        // text. An absent Subject is `null` on the v3 wire and renders as
+        // the empty string, as before.
+        subject: dto
+            .subject
+            .as_deref()
+            .map(crate::domain::header_safe_text)
+            .unwrap_or_default(),
         // `envelope list` carries no snippet (ADR 0001 finding 2); Tmail
         // fills it only once full messages are fetched (Phase 4+).
         snippet: None,
         // Missing/absent Date header: the Unix epoch renders as a stable,
         // obviously-old date instead of inventing "now" (ADR 0001
         // finding 2).
-        timestamp: dto.date.unwrap_or_else(time::epoch),
+        timestamp: dto
+            .date
+            .as_deref()
+            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+            .unwrap_or_else(time::epoch),
         is_read: has_flag(&dto.flags, "\\Seen", "seen"),
         is_starred: has_flag(&dto.flags, "\\Flagged", "flagged"),
         has_attachments: dto.has_attachment.unwrap_or(false),
@@ -99,13 +108,6 @@ fn address(dto: &dto::AddressDto) -> Address {
     }
 }
 
-fn part_address(dto: &dto::PartAddressDto) -> Address {
-    Address {
-        name: dto.name.as_deref().map(crate::domain::header_safe_text),
-        email: dto.address.clone(),
-    }
-}
-
 /// `\Seen`/`flagged`-style flag detection: IANA tag when set, otherwise the
 /// raw wire spelling compared case-insensitively.
 fn has_flag(flags: &[dto::FlagDto], raw: &str, iana: &str) -> bool {
@@ -114,86 +116,53 @@ fn has_flag(flags: &[dto::FlagDto], raw: &str, iana: &str) -> bool {
         .any(|flag| flag.iana.as_deref() == Some(iana) || flag.raw.eq_ignore_ascii_case(raw))
 }
 
-/// Map a `message read` dump into one domain message (plan §7). Missing
+/// Map a `message read` view into one domain message (plan §7). Missing
 /// headers, bodies, and attachments all map to safe defaults: the reader
 /// must render what exists and tolerate what does not (plan §19 Phase 4).
+///
+/// Himalaya 3 decodes the headers, the text and HTML bodies, and the part
+/// list itself, so this is straight field mapping: no MIME interpretation
+/// happens here any more.
 pub(crate) fn message(dto: dto::MessageReadDto, locator: MessageLocator) -> Message {
-    let headers = parts_headers(&dto.parts);
-    let mut message = Message {
+    let headers = dto.headers;
+    Message {
         id: locator.id,
         mailbox_id: locator.mailbox,
         headers: MessageHeaders {
-            subject: text_header(&headers, "subject").unwrap_or_default(),
-            from: address_header(&headers, "from"),
-            to: address_header(&headers, "to"),
-            cc: address_header(&headers, "cc"),
+            // Decoded encoded-words can carry CR/LF (ticket 9anh): a decoded
+            // value must never ride back into outgoing MIME as raw header
+            // text.
+            subject: headers
+                .subject
+                .as_deref()
+                .map(crate::domain::header_safe_text)
+                .unwrap_or_default(),
+            from: headers.from.iter().map(address).collect(),
+            to: headers.to.iter().map(address).collect(),
+            cc: headers.cc.iter().map(address).collect(),
             // Draft copies stored in the Drafts mailbox keep their Bcc
             // header so reopening recovers the hidden recipients.
-            bcc: address_header(&headers, "bcc"),
-            date: date_header(&headers, "date"),
-            message_id: text_header(&headers, "message-id"),
-            in_reply_to: text_header(&headers, "in-reply-to").map(bare_ids),
-            references: text_header(&headers, "references").map(bare_ids),
+            bcc: headers.bcc.iter().map(address).collect(),
+            date: headers
+                .date
+                .as_deref()
+                .and_then(|date| DateTime::parse_from_rfc3339(date).ok()),
+            // Decoded header bytes must never carry CR/LF into reply
+            // seeding, which writes them back as `In-Reply-To:`.
+            message_id: headers
+                .message_id
+                .as_deref()
+                .map(crate::domain::header_safe_text)
+                .map(|id| crate::domain::message::bare_message_id(&id).to_owned())
+                .filter(|id| !id.is_empty()),
+            in_reply_to: join_ids(headers.in_reply_to),
+            references: join_ids(headers.references),
         },
-        plain_body: None,
-        html_body: None,
-        attachments: Vec::new(),
-    };
-    if let Some(index) = dto.text_body.first() {
-        message.plain_body = text_body(&dto, *index);
-    }
-    if let Some(index) = dto.html_body.first() {
-        message.html_body = html_body(&dto, *index);
-    }
-    message.attachments = dto
-        .attachments
-        .iter()
-        .filter_map(|index| attachment(&dto, *index))
-        .collect();
-    message
-}
-
-/// Headers of the first part that carries any (the top-level part for a
-/// well-formed message; fallback keeps degenerate dumps renderable).
-fn parts_headers(parts: &[dto::PartDto]) -> Vec<dto::HeaderDto> {
-    parts
-        .iter()
-        .find(|part| !part.headers.is_empty())
-        .map(|part| part.headers.clone())
-        .unwrap_or_default()
-}
-
-fn header<'a>(headers: &'a [dto::HeaderDto], name: &str) -> Option<&'a dto::HeaderValueDto> {
-    // mail_parser's serde dump spells header names with underscores
-    // (`content_type`, `message_id`); the dashed RFC spelling appears in
-    // synthetic shapes. Normalize both sides and match case-insensitively —
-    // the Phase 5 fixture corpus caught this for attachment metadata.
-    let needle = name.replace('-', "_");
-    headers
-        .iter()
-        .find(|header| {
-            header
-                .name
-                .as_str()
-                .replace('-', "_")
-                .eq_ignore_ascii_case(&needle)
-        })
-        .and_then(|header| header.value.as_ref())
-}
-
-fn text_header(headers: &[dto::HeaderDto], name: &str) -> Option<String> {
-    match header(headers, name) {
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::Text(text))) => {
-            // RFC 2047 decoding can surface real CR/LF from an encoded
-            // word; a decoded value must never ride back into outgoing
-            // MIME as raw header text (ticket 9anh).
-            Some(crate::domain::header_safe_text(text))
-        }
-        // `References` and friends serialize as a list of ids.
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::TextList(ids))) => {
-            Some(crate::domain::header_safe_text(&ids.join(" ")))
-        }
-        _ => None,
+        // Both bodies arrive decoded to UTF-8, `null` when the message has
+        // none.
+        plain_body: dto.text,
+        html_body: dto.html,
+        attachments: dto.parts.iter().filter_map(part_attachment).collect(),
     }
 }
 
@@ -208,139 +177,33 @@ fn bare_ids(raw: String) -> String {
         .join(" ")
 }
 
-fn address_header(headers: &[dto::HeaderDto], name: &str) -> Vec<Address> {
-    match header(headers, name) {
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::Address(
-            dto::AddressValueDto::List(list),
-        ))) => list.iter().map(part_address).collect(),
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::Address(
-            dto::AddressValueDto::Group(groups),
-        ))) => groups
-            .iter()
-            .flat_map(|group| group.addresses.iter().map(part_address))
-            .collect(),
-        _ => Vec::new(),
+/// Join the v3 id list into the domain's single bare-id string, keeping the
+/// old normalization: angle brackets stripped, whitespace collapsed, and
+/// CR/LF made harmless (`header_safe_text`) because the ids feed reply
+/// headers.
+fn join_ids(ids: Vec<String>) -> Option<String> {
+    let joined = crate::domain::header_safe_text(&ids.join(" "));
+    let bare = bare_ids(joined);
+    (!bare.is_empty()).then_some(bare)
+}
+
+/// Attachment metadata for one leaf part. Only `attachment` parts become
+/// attachment chips, matching the previous mail-parser attachment set;
+/// inline parts (CID images an HTML body shows) stay out. A part whose id
+/// is not the numeric position Himalaya documents is skipped rather than
+/// guessed.
+fn part_attachment(part: &dto::MessagePartDto) -> Option<Attachment> {
+    if part.role != "attachment" {
+        return None;
     }
-}
-
-fn date_header(headers: &[dto::HeaderDto], name: &str) -> Option<DateTime<FixedOffset>> {
-    match header(headers, name) {
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::DateTime(raw))) => {
-            fixed_datetime(raw)
-        }
-        _ => None,
-    }
-}
-
-/// Convert mail_parser's split offset fields into a chrono timestamp. The
-/// sign rides on `tz_before_gmt` (fixture: `tz_before_gmt: false, tz_hour:
-/// 3` is `+03:00`); a malformed wall clock yields `None`, never a panic.
-fn fixed_datetime(raw: &dto::RawDateTimeDto) -> Option<DateTime<FixedOffset>> {
-    // The offset fields are backend-supplied (review 31): saturate the
-    // whole pipeline instead of `abs()`/mul/add, which panic in debug on
-    // i32::MIN and wrap on huge values — failing the fn's own "never a
-    // panic" contract. `FixedOffset::east_opt` rejects any offset the
-    // saturated result cannot represent, so garbage stays a None date.
-    let minutes = raw
-        .tz_hour
-        .saturating_abs()
-        .saturating_mul(60)
-        .saturating_add(i32::try_from(raw.tz_minute).unwrap_or(i32::MAX));
-    let offset_seconds = if raw.tz_before_gmt {
-        minutes.saturating_mul(-60)
-    } else {
-        minutes.saturating_mul(60)
-    };
-    let offset = FixedOffset::east_opt(offset_seconds)?;
-    offset
-        .with_ymd_and_hms(
-            raw.year,
-            raw.month.clamp(1, 12),
-            raw.day.clamp(1, 31),
-            raw.hour.clamp(0, 23),
-            raw.minute.clamp(0, 59),
-            raw.second.clamp(0, 59),
-        )
-        .single()
-}
-
-fn body_of(dto: &dto::MessageReadDto, index: usize) -> Option<&dto::BodyDto> {
-    dto.parts.get(index).and_then(|part| part.body.as_ref())
-}
-
-fn text_body(dto: &dto::MessageReadDto, index: usize) -> Option<String> {
-    match body_of(dto, index) {
-        Some(dto::BodyDto::Known(dto::KnownBody::Text(text))) => Some(text.clone()),
-        _ => None,
-    }
-}
-
-fn html_body(dto: &dto::MessageReadDto, index: usize) -> Option<String> {
-    match body_of(dto, index) {
-        Some(dto::BodyDto::Known(dto::KnownBody::Html(html))) => Some(html.clone()),
-        // An HTML body shipped as decoded text still renders in Phase 5;
-        // tolerate the loose shape instead of dropping the content.
-        Some(dto::BodyDto::Known(dto::KnownBody::Text(text))) if looks_like_html(text) => {
-            Some(text.clone())
-        }
-        _ => None,
-    }
-}
-
-/// Cheap shape sniff for the loose text-as-html fallback above.
-fn looks_like_html(text: &str) -> bool {
-    let head = text.trim_start();
-    head.starts_with('<') && head.to_ascii_lowercase().contains("html")
-}
-
-/// Attachment metadata for one part index: name from Content-Disposition
-/// `filename` / Content-Type `name`, media type from Content-Type, size
-/// from the decoded binary length. Parts without a usable body are skipped
-/// rather than listed with fabricated sizes.
-fn attachment(dto: &dto::MessageReadDto, index: usize) -> Option<Attachment> {
-    let part = dto.parts.get(index)?;
-    let headers = &part.headers;
-    let content_type = match header(headers, "content-type") {
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::ContentType(ct))) => {
-            Some(ct.clone())
-        }
-        _ => None,
-    };
-    let disposition_name = match header(headers, "content-disposition") {
-        Some(dto::HeaderValueDto::Known(dto::KnownHeaderValue::ContentType(ct))) => {
-            attribute(ct, "filename")
-        }
-        _ => None,
-    };
-    let type_name = content_type.as_ref().and_then(|ct| attribute(ct, "name"));
-    let mime_type = content_type.as_ref().map(|ct| match &ct.c_subtype {
-        Some(subtype) if !subtype.is_empty() => format!("{}/{}", ct.c_type, subtype),
-        _ => ct.c_type.clone(),
-    });
-    let size = match part.body.as_ref()? {
-        dto::BodyDto::Known(dto::KnownBody::Binary(bytes)) => Some(bytes.len() as u64),
-        _ => None,
-    };
+    // Ids are 1-based positions; a zero or non-numeric id names no part.
+    let part_id = part.id.parse::<usize>().ok().filter(|id| *id > 0)?;
     Some(Attachment {
-        name: disposition_name.or(type_name),
-        mime_type,
-        size,
-        // Himalaya's attachment commands identify parts by the 1-based
-        // position in the MIME tree (`id = part_index + 1`, its own
-        // `attachment download` loop over `message.attachments`), while
-        // this index is 0-based. Off by one here sends `attachment
-        // download` after a nonexistent part ("No attachment with id N on
-        // message …"), so store the id the download expects.
-        part_id: index + 1,
+        name: part.filename.clone(),
+        mime_type: part.mime.clone(),
+        size: part.size.and_then(|size| u64::try_from(size).ok()),
+        part_id,
     })
-}
-
-fn attribute(ct: &dto::ContentTypeDto, name: &str) -> Option<String> {
-    ct.attributes
-        .iter()
-        .find(|attr| attr.name.eq_ignore_ascii_case(name))
-        .and_then(|attr| attr.value.clone())
-        .filter(|value| !value.is_empty())
 }
 
 /// Resolve a mailbox's role: exact `mailbox.alias` value match first,
@@ -505,7 +368,7 @@ mod tests {
         let page = envelopes(dto, mailbox_id.clone(), 0, 20);
         assert_eq!(page.offset, 0);
         assert_eq!(page.limit, 20);
-        assert_eq!(page.total, None);
+        assert_eq!(page.total, Some(5));
         assert_eq!(page.items.len(), 5);
 
         let first = &page.items[0];
@@ -522,6 +385,9 @@ mod tests {
         assert!(first.is_starred, "\\Flagged maps to starred");
         assert!(!first.is_read, "no \\Seen flag");
         assert!(!first.has_attachments);
+        // A null Subject on the v3 wire renders as the empty string, never
+        // as the literal "None" or a failed page.
+        assert_eq!(page.items[1].subject, "");
 
         let seen = &page.items[2];
         assert!(seen.is_read);
@@ -530,6 +396,48 @@ mod tests {
         let unicode = &page.items[3];
         assert_eq!(unicode.subject, "Grüße mit emoji 🎉");
         assert_eq!(unicode.from[0].display(), "Dave");
+    }
+
+    #[test]
+    fn camel_case_keys_and_null_subject_map() {
+        // The v3 wire shape, verbatim (captured from Himalaya 3.0.0):
+        // camelCase keys, null subject, Z date, hasAttachment, and an
+        // unknown future key that must not break the page.
+        let dto: dto::EnvelopesDto = serde_json::from_str(
+            r#"{"envelopes":[{
+                "id":"1.m1.host",
+                "messageId":null,
+                "inReplyTo":[],
+                "flags":[],
+                "subject":null,
+                "from":[],
+                "to":[],
+                "date":"2026-09-02T10:00:00Z",
+                "size":239,
+                "hasAttachment":true,
+                "futureKey":{"ignored":true}
+            }],"nextPage":"2","total":1,"errors":[]}"#,
+        )
+        .expect("v3 shape parses");
+        let page = envelopes(dto, MailboxId(String::from("INBOX")), 0, 20);
+        assert_eq!(page.total, Some(1));
+        let message = &page.items[0];
+        assert_eq!(message.subject, "");
+        assert!(message.has_attachments, "hasAttachment maps");
+        assert_eq!(message.timestamp.to_rfc3339(), "2026-09-02T10:00:00+00:00");
+        assert_eq!(message.message_id, None);
+    }
+
+    #[test]
+    fn an_unparseable_envelope_date_degrades_to_the_epoch() {
+        let dto: dto::EnvelopesDto =
+            serde_json::from_str(r#"{"envelopes":[{"id":"x","subject":"S","date":"not a date"}]}"#)
+                .expect("the page still parses");
+        let page = envelopes(dto, MailboxId(String::from("INBOX")), 0, 20);
+        assert_eq!(
+            page.items[0].timestamp.to_rfc3339(),
+            "1970-01-01T00:00:00+00:00"
+        );
     }
 
     #[test]
@@ -685,6 +593,22 @@ mod tests {
     }
 
     #[test]
+    fn imap_list_status_wrapper_parses() {
+        // Himalaya 3 wraps every protocol listing in its tagged
+        // completion: `{"status":"OK", ...}`. The wizard only needs the
+        // mailbox rows and must ignore the wrapper.
+        let dto: dto::ImapMailboxesDto = serde_json::from_str(
+            r#"{"status":"OK","mailboxes":[
+                {"name":"INBOX","delimiter":"/","attributes":["\\HasNoChildren"]},
+                {"name":"Отправленные","delimiter":"/","attributes":["\\Sent"]}
+            ]}"#,
+        )
+        .expect("status-wrapped listing parses");
+        let tested = tested_mailboxes(vec!["INBOX".into(), "Отправленные".into()], dto);
+        assert_eq!(tested[1].role, Some(MailboxRole::Sent));
+    }
+
+    #[test]
     fn map_fixture_mailbox_list() {
         let dto: dto::MailboxesDto = serde_json::from_str(
             r#"{"mailboxes":[
@@ -734,17 +658,12 @@ mod tests {
         assert_eq!(labels, 3, "folders first, labels last");
     }
 
-    /// Real probe output captured in Phase 0 (ADR 0001 finding 10).
+    /// Real `message read --json` captures from himalaya 3.0.0 over the
+    /// maildir probe: the flattened envelope row plus the normalised view.
     const MESSAGE_READ_PLAIN: &str =
         include_str!("../../../fixtures/himalaya/message-read-plain.json");
     const MESSAGE_READ_MULTIPART: &str =
         include_str!("../../../fixtures/himalaya/message-read-multipart.json");
-    /// Real probe output captured from a Gmail IMAP account (himalaya
-    /// 2.1.0): header names outside mail_parser's enum arrive as tagged
-    /// maps and `Received` values as structured maps — the shapes real
-    /// mail carries in bulk. Synthetic content, wire shapes verbatim.
-    const MESSAGE_READ_GMAIL: &str =
-        include_str!("../../../fixtures/himalaya/message-read-gmail.json");
 
     fn locator() -> MessageLocator {
         MessageLocator {
@@ -754,27 +673,32 @@ mod tests {
         }
     }
 
+    fn read(json: &str) -> Message {
+        let dto: dto::MessageReadDto = serde_json::from_str(json).expect("fixture parses");
+        message(dto, locator())
+    }
+
     #[test]
     fn maps_real_plain_message_fixture() {
-        let dto: dto::MessageReadDto =
-            serde_json::from_str(MESSAGE_READ_PLAIN).expect("fixture parses");
-        let message = message(dto, locator());
+        let message = read(MESSAGE_READ_PLAIN);
         assert_eq!(message.id.0, "env-9");
         assert_eq!(message.mailbox_id.0, "INBOX");
-        assert_eq!(message.headers.subject, "Plain text only");
+        assert_eq!(message.headers.subject, "Integration hello");
         assert_eq!(message.headers.from.len(), 1);
-        assert_eq!(message.headers.from[0].display(), "Bob");
+        assert_eq!(message.headers.from[0].display(), "Ada Lovelace");
         assert_eq!(message.headers.to.len(), 1);
+        assert_eq!(message.headers.to[0].email, "probe@tmail.local");
         assert!(message.headers.cc.is_empty());
+        assert!(message.headers.bcc.is_empty());
+        let date = message.headers.date.expect("date parses");
+        assert_eq!(date.to_rfc3339(), "2026-09-02T10:00:00+00:00");
         assert_eq!(
             message.headers.message_id.as_deref(),
-            Some("3180034027954358661@tmail.local")
+            Some("integration-1@tmail.local")
         );
-        let date = message.headers.date.expect("date parses");
-        assert_eq!(date.to_rfc3339(), "2026-09-02T10:03:40+03:00");
         assert_eq!(
             message.plain_body.as_deref(),
-            Some("This is a plain text message.\nLine two.\n")
+            Some("Hello from the integration suite.\n")
         );
         assert_eq!(message.html_body, None);
         assert!(message.attachments.is_empty());
@@ -782,22 +706,39 @@ mod tests {
 
     #[test]
     fn maps_real_multipart_message_fixture() {
-        let dto: dto::MessageReadDto =
-            serde_json::from_str(MESSAGE_READ_MULTIPART).expect("fixture parses");
-        let message = message(dto, locator());
+        let message = read(MESSAGE_READ_MULTIPART);
         assert_eq!(message.headers.subject, "HTML alternative");
+        assert_eq!(message.headers.from[0].display(), "Carol");
+        assert_eq!(message.headers.cc.len(), 1);
+        assert_eq!(message.headers.cc[0].display(), "Dave");
+        let date = message.headers.date.expect("date parses");
+        assert_eq!(
+            date.to_rfc3339(),
+            "2026-09-03T00:26:02-07:00",
+            "the header's own offset is preserved"
+        );
+        // Both decoded bodies arrive from Himalaya; the text body comes
+        // from the alternative's plain part.
         assert_eq!(
             message.plain_body.as_deref(),
             Some("This message prefers HTML.\n"),
-            "plain body comes from the text_body part index"
+            "plain body comes from the view's text"
         );
         assert!(
             message
                 .html_body
                 .as_deref()
-                .is_some_and(|h| h.contains("html")),
-            "html body comes from the html_body part index"
+                .is_some_and(|html| html.contains("<b>prefers</b>")),
+            "html body comes from the view's html"
         );
+        assert_eq!(message.attachments.len(), 1);
+        let pdf = &message.attachments[0];
+        assert_eq!(pdf.name.as_deref(), Some("report.pdf"));
+        assert_eq!(pdf.mime_type.as_deref(), Some("application/pdf"));
+        assert_eq!(pdf.size, Some(9), "decoded size, not the base64 length");
+        // The nested multipart tree puts the PDF at leaf position 5, the
+        // id `attachment download` takes (captured from the real binary).
+        assert_eq!(pdf.part_id, 5);
     }
 
     /// Acceptance (plan §19 Phase 7): the forward representation is
@@ -805,59 +746,30 @@ mod tests {
     /// through the production mapping, then the forward seed.
     #[test]
     fn forward_seed_from_real_plain_fixture_carries_a_clear_block() {
-        let dto: dto::MessageReadDto =
-            serde_json::from_str(MESSAGE_READ_PLAIN).expect("fixture parses");
-        let message = message(dto, locator());
+        let message = read(MESSAGE_READ_PLAIN);
         let seed = crate::domain::reply::seed_forward(&message);
-        assert_eq!(seed.subject, "Fwd: Plain text only");
+        assert_eq!(seed.subject, "Fwd: Integration hello");
         assert_eq!(seed.in_reply_to, None, "forwards start a new thread");
         let body = seed.body;
         assert!(body.contains("---------- Forwarded message ---------"));
-        assert!(body.contains("From: Bob <bob@example.org>"));
-        assert!(body.contains("Date: 2026-09-02 10:03"));
-        assert!(body.contains("Subject: Plain text only"));
+        assert!(body.contains("From: Ada Lovelace <ada@example.org>"));
+        assert!(body.contains("Date: 2026-09-02 10:00"));
+        assert!(body.contains("Subject: Integration hello"));
         assert!(body.contains("To: probe@tmail.local"));
         assert!(
-            body.ends_with("\nThis is a plain text message.\nLine two.\n"),
+            body.ends_with("\nHello from the integration suite.\n"),
             "original body follows the block:\n{body}"
         );
     }
 
     #[test]
-    fn maps_real_gmail_shaped_message_with_tagged_header_names() {
-        let dto: dto::MessageReadDto =
-            serde_json::from_str(MESSAGE_READ_GMAIL).expect("fixture parses");
-        let message = message(dto, locator());
-        // Known names still resolve next to the tagged ones.
-        assert_eq!(message.headers.subject, "Your order has shipped");
-        assert_eq!(message.headers.from.len(), 1);
-        assert_eq!(message.headers.from[0].display(), "Example Shop");
-        assert_eq!(message.headers.to.len(), 1);
-        assert_eq!(
-            message.headers.message_id.as_deref(),
-            Some("1378089180.1165937.1788420358561@mailer.example.com")
-        );
-        let date = message.headers.date.expect("date parses");
-        assert_eq!(date.to_rfc3339(), "2026-09-03T00:26:02-07:00");
-        // Gmail marketing mail ships HTML-only: both body indexes point at
-        // the same part, whose body is the Html variant.
-        assert!(
-            message
-                .html_body
-                .as_deref()
-                .is_some_and(|html| html.contains("<html>"))
-        );
-        assert_eq!(message.plain_body, None);
-        assert!(message.attachments.is_empty());
-    }
-
-    #[test]
-    fn empty_dump_maps_to_renderable_defaults() {
-        let dto: dto::MessageReadDto = serde_json::from_str("{}").expect("parses");
-        let message = message(dto, locator());
+    fn empty_view_maps_to_renderable_defaults() {
+        let message = read("{}");
         assert_eq!(message.headers.subject, "");
         assert!(message.headers.from.is_empty());
         assert_eq!(message.headers.date, None);
+        assert_eq!(message.headers.in_reply_to, None);
+        assert_eq!(message.headers.references, None);
         assert_eq!(message.plain_body, None);
         assert_eq!(message.html_body, None);
         assert!(message.attachments.is_empty());
@@ -867,21 +779,14 @@ mod tests {
     fn draft_bcc_header_maps_to_the_hidden_recipients() {
         // Draft copies stored in the Drafts mailbox keep their Bcc header
         // (`message add` writes it); reopening the draft needs it back.
-        let dto: dto::MessageReadDto = serde_json::from_str(
-            r#"{
-                "text_body": [0],
-                "parts": [{"headers": [
-                    {"name":"subject","value":{"Text":"Draft"}},
-                    {"name":"bcc","value":{"Address":{"List":[
-                        {"name":null,"address":"hidden@example.com"}
-                    ]}}}
-                ],"body":{"Text":"body"}}]
-            }"#,
-        )
-        .expect("parses");
-        let message = message(dto, locator());
+        let message = read(
+            r#"{"headers":{"subject":"Draft","bcc":[
+                {"name":null,"email":"hidden@example.com"}
+            ]},"text":"body"}"#,
+        );
         assert_eq!(message.headers.bcc.len(), 1);
         assert_eq!(message.headers.bcc[0].display(), "hidden@example.com");
+        assert_eq!(message.plain_body.as_deref(), Some("body"));
     }
 
     #[test]
@@ -890,18 +795,13 @@ mod tests {
         // decoded subject feeds back into outgoing MIME. The mapping must
         // never hand on header-boundary bytes, and display names ride the
         // same defense.
-        let dto: dto::MessageReadDto = serde_json::from_str(
-            r#"{
-                "parts": [{"headers": [
-                    {"name":"subject","value":{"Text":"Hi\r\nBcc: victim@evil.example"}},
-                    {"name":"from","value":{"Address":{"List":[
-                        {"name":"Evil\r\nBcc: victim@evil.example","address":"a@evil.example"}
-                    ]}}}
-                ]}]
-            }"#,
-        )
-        .expect("parses");
-        let message = message(dto, locator());
+        let message = read(
+            r#"{"headers":{
+                "subject":"Hi\r\nBcc: victim@evil.example",
+                "from":[{"name":"Evil\r\nBcc: victim@evil.example","email":"a@evil.example"}],
+                "messageId":"id@tmail.local\r\nBcc: victim@evil.example"
+            }}"#,
+        );
         assert_eq!(
             message.headers.subject, "Hi Bcc: victim@evil.example",
             "CR/LF became spaces, never a header boundary"
@@ -911,23 +811,43 @@ mod tests {
             message.headers.from[0].display(),
             "Evil Bcc: victim@evil.example"
         );
+        assert_eq!(
+            message.headers.message_id.as_deref(),
+            Some("id@tmail.local Bcc: victim@evil.example"),
+            "the Message-ID is sanitized too: reply seeding writes it back"
+        );
+    }
+
+    #[test]
+    fn html_only_mail_keeps_its_markup_and_no_plain_body() {
+        // Marketing mail ships HTML-only: `text` is null and the HTML body
+        // is what the reader converts for display.
+        let message = read(
+            r#"{"headers":{"subject":"Your order has shipped"},
+                "text":null,
+                "html":"<html><body><p>Shipped</p></body></html>"}"#,
+        );
+        assert_eq!(message.plain_body, None);
+        assert!(
+            message
+                .html_body
+                .as_deref()
+                .is_some_and(|html| html.contains("<p>Shipped</p>"))
+        );
     }
 
     #[test]
     fn reply_thread_headers_map_to_bare_ids() {
-        // Angle brackets and runs of whitespace are normalized away: bare
+        // The v3 wire already strips brackets; a value that still carries
+        // them (or runs of whitespace) is normalized anyway, because bare
         // ids are the identity Tmail matches on (ADR 0001 finding 4).
-        let dto: dto::MessageReadDto = serde_json::from_str(
-            r#"{
-                "parts": [{"headers": [
-                    {"name":"message-id","value":{"Text":"3180034027954358661@tmail.local"}},
-                    {"name":"in-reply-to","value":{"Text":"<6053432595490343824@tmail.local>"}},
-                    {"name":"references","value":{"Text":"<0@tmail.local>  <6053432595490343824@tmail.local>"}}
-                ]}]
-            }"#,
-        )
-        .expect("parses");
-        let message = message(dto, locator());
+        let message = read(
+            r#"{"headers":{
+                "messageId":"3180034027954358661@tmail.local",
+                "inReplyTo":["<6053432595490343824@tmail.local>"],
+                "references":["0@tmail.local","6053432595490343824@tmail.local"]
+            }}"#,
+        );
         assert_eq!(
             message.headers.in_reply_to.as_deref(),
             Some("6053432595490343824@tmail.local")
@@ -939,117 +859,59 @@ mod tests {
     }
 
     #[test]
-    fn attachment_metadata_maps_from_part_headers() {
-        let dto: dto::MessageReadDto = serde_json::from_str(
-            r#"{
-                "parts": [
-                    {"headers": [{"name":"subject","value":{"Text":"att"}}],
-                     "body": {"Multipart": [1, 2]}},
-                    {"headers": [{"name":"content-type","value":{"ContentType":{
-                        "c_type":"application","c_subtype":"pdf",
-                        "attributes":[{"name":"name","value":"report.pdf"}]}}}],
-                     "body": {"Binary": [1,2,3,4,5]}},
-                    {"headers": [{"name":"content-type","value":{"ContentType":{
-                        "c_type":"image","c_subtype":"jpeg"}}},
-                        {"name":"content-disposition","value":{"ContentType":{
-                        "c_type":"attachment","c_subtype":null,
-                        "attributes":[{"name":"filename","value":"photo 1.jpg"}]}}}],
-                     "body": {"Binary": [9,9]}}
-                ],
-                "attachments": [1, 2]
-            }"#,
-        )
-        .expect("parses");
-        let message = message(dto, locator());
-        assert_eq!(message.attachments.len(), 2);
-        let pdf = &message.attachments[0];
-        assert_eq!(pdf.name.as_deref(), Some("report.pdf"));
-        assert_eq!(pdf.mime_type.as_deref(), Some("application/pdf"));
-        assert_eq!(pdf.size, Some(5));
-        assert_eq!(pdf.part_id, 2, "part index 1 → download id 2");
-        let jpg = &message.attachments[1];
-        assert_eq!(
-            jpg.name.as_deref(),
-            Some("photo 1.jpg"),
-            "disposition filename wins over type name"
+    fn attachment_metadata_maps_from_parts() {
+        let message = read(
+            r#"{"parts":[
+                {"id":"1","role":"body","mime":"multipart/mixed","size":0},
+                {"id":"2","role":"body","mime":"text/plain","size":4},
+                {"id":"3","role":"inline","mime":"image/png","filename":null,"size":2},
+                {"id":"4","role":"attachment","mime":"image/jpeg","filename":"photo 1.jpg","size":2},
+                {"id":"5","role":"attachment","mime":"application/pdf","filename":"report.pdf","size":5}
+            ]}"#,
         );
+        assert_eq!(
+            message.attachments.len(),
+            2,
+            "inline parts stay out, as with the old attachment list"
+        );
+        let jpg = &message.attachments[0];
+        assert_eq!(jpg.name.as_deref(), Some("photo 1.jpg"));
         assert_eq!(jpg.mime_type.as_deref(), Some("image/jpeg"));
         assert_eq!(jpg.size, Some(2));
-        assert_eq!(jpg.part_id, 3, "part index 2 → download id 3");
+        assert_eq!(jpg.part_id, 4);
+        let pdf = &message.attachments[1];
+        assert_eq!(pdf.part_id, 5, "the wire id is used verbatim");
     }
 
     #[test]
-    fn datetime_offsets_support_negative_and_broken_values() {
-        let negative = fixed_datetime(&dto::RawDateTimeDto {
-            year: 2026,
-            month: 9,
-            day: 2,
-            hour: 10,
-            minute: 3,
-            second: 40,
-            tz_before_gmt: true,
-            tz_hour: 5,
-            tz_minute: 30,
-        });
-        assert_eq!(
-            negative.map(|d| d.to_rfc3339()),
-            Some("2026-09-02T10:03:40-05:30".into())
+    fn a_non_numeric_part_id_is_skipped_not_guessed() {
+        let message = read(
+            r#"{"parts":[
+                {"id":"1","role":"attachment","mime":"application/pdf","size":1},
+                {"id":"1.2","role":"attachment","mime":"application/pdf","size":1},
+                {"id":"0","role":"attachment","mime":"application/pdf","size":1},
+                {"id":"3","role":"attachment","mime":"application/pdf","size":-1}
+            ]}"#,
         );
-        // Month out of range clamps instead of panicking…
-        let clamped = fixed_datetime(&dto::RawDateTimeDto {
-            year: 2026,
-            month: 13,
-            day: 2,
-            hour: 25,
-            minute: 3,
-            second: 40,
-            tz_before_gmt: false,
-            tz_hour: 0,
-            tz_minute: 0,
-        });
-        assert!(clamped.is_some());
-        // …and a hopeless wall clock is None, never a panic.
-        let broken = fixed_datetime(&dto::RawDateTimeDto {
-            year: 2026,
-            month: 2,
-            day: 30,
-            hour: 10,
-            minute: 3,
-            second: 40,
-            tz_before_gmt: false,
-            tz_hour: 0,
-            tz_minute: 0,
-        });
-        assert_eq!(broken, None);
-        // Malformed offset fields saturate instead of panicking/wrapping
-        // (review 31): an unrepresentable offset is None, a normal offset
-        // survives the saturating pipeline unchanged.
-        let absurd_offset = fixed_datetime(&dto::RawDateTimeDto {
-            year: 2026,
-            month: 2,
-            day: 28,
-            hour: 10,
-            minute: 3,
-            second: 40,
-            tz_before_gmt: false,
-            tz_hour: i32::MIN,
-            tz_minute: u32::MAX,
-        });
-        assert_eq!(absurd_offset, None, "saturated garbage is None, not a wrap");
-        let huge_minute = fixed_datetime(&dto::RawDateTimeDto {
-            year: 2026,
-            month: 2,
-            day: 28,
-            hour: 10,
-            minute: 3,
-            second: 40,
-            tz_before_gmt: false,
-            tz_hour: 0,
-            tz_minute: u32::MAX,
-        });
+        assert_eq!(message.attachments.len(), 2);
+        assert_eq!(message.attachments[0].part_id, 1);
         assert_eq!(
-            huge_minute, None,
-            "an overflowing minute cannot become a tz"
+            message.attachments[1].size, None,
+            "a negative size degrades to unknown, never wraps"
         );
+    }
+
+    #[test]
+    fn unknown_keys_at_every_level_are_ignored() {
+        let message = read(
+            r#"{"id":"x","etag":null,"future":1,
+                "headers":{"subject":"S","replyTo":[],"sender":[],"listId":null,"invalid":{}},
+                "parts":[{"id":"1","role":"body","mime":"text/plain","contentId":null,
+                          "charset":"utf-8","method":null,"future":true}],
+                "text":"body"}"#,
+        );
+        assert_eq!(message.headers.subject, "S");
+        assert_eq!(message.plain_body.as_deref(), Some("body"));
+        assert_eq!(message.attachments.len(), 0, "a body part is no attachment");
     }
 }

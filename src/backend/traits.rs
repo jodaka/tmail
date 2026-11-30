@@ -40,14 +40,20 @@ pub struct RequestContext {
 #[derive(Debug, Error)]
 pub enum BackendError {
     /// The child process ran but exited unsuccessfully. ADR 0001 finding 1:
-    /// with `--json`, himalaya reports errors as JSON on stdout with exit
-    /// code 1, so the detail prefers that message and falls back to stderr.
+    /// with `--json`, himalaya reports failures as JSON on stdout (exit 2
+    /// for a refused command line, 3 for a refusal or a partial outcome,
+    /// 1 for no answer), so the detail prefers that message and falls back
+    /// to stderr.
     #[error("{program} command failed (exit {code:?}): {detail}")]
     Command {
         /// The executable the adapter ran — a name from the configuration,
         /// not a backend name baked into the shared error type.
         program: String,
         code: Option<i32>,
+        /// Himalaya 3's stable failure code (`message-not-found`,
+        /// `capability-missing`, `recipient-refused`, ...), when the
+        /// failure carries one.
+        error_code: Option<String>,
         detail: String,
     },
 
@@ -60,6 +66,16 @@ pub enum BackendError {
     /// A request the adapter cannot even translate (e.g. a zero page size).
     #[error("invalid backend request: {0}")]
     InvalidRequest(String),
+
+    /// A write completed in part: the other items succeeded and the
+    /// failures are named. Not retryable as a whole (a retry would repeat
+    /// the successful items); the UI shows it without a Retry button.
+    #[error("partial outcome: {detail}")]
+    Partial {
+        /// Himalaya 3's stable code of the first failed item, when any.
+        error_code: Option<String>,
+        detail: String,
+    },
 
     /// The request was cancelled before completing; the owned child was
     /// terminated. The operation manager suppresses this outcome rather

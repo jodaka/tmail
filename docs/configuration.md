@@ -1,28 +1,61 @@
 # Configuration
 
-Tmail and Himalaya share **one** TOML file. Himalaya's `[accounts.*]`
-blocks (servers, credentials) keep their own format and are never touched
-by Tmail; Tmail reads its own `[tmail…]` tables from the same file (himalaya
-2.1.0 tolerates the unknown root tables).
+Tmail and Himalaya use **two** TOML files:
 
-## Which file is loaded
+- **Tmail's config** holds every `[tmail…]` table described below.
+- **Himalaya's config** holds the `[accounts.*]` blocks (servers,
+  credentials, mailbox aliases) and is never modified by Tmail beyond the
+  account wizard. It is forwarded to the `himalaya` CLI with `-c`.
 
-Exactly one of, in priority order:
+Himalaya 3 refuses unknown configuration keys, so tmail settings can no
+longer live beside `[accounts.*]`. A legacy shared file is migrated once
+with `tmail --migrate [path/to/old-config.toml]`: it moves `[tmail]` into
+tmail's own file, leaves the Himalaya file account-only, backs both up as
+`*.before-tmail-migrate` (a second run never overwrites the first backup),
+and (when the source is not in a well-known Himalaya location) pins it in
+`[tmail].himalaya_config`. An existing `[tmail]` table in the destination is
+refused unless `--force` is passed, which replaces it.
+
+## Which files are loaded
+
+**Tmail's config**, in priority order:
 
 1. The path given as the first CLI argument (`tmail path/to/config.toml`)
 2. The `TMAIL_CONFIG` environment variable
-3. `~/.config/himalaya/config.toml` (if it exists)
-4. `~/Library/Application Support/himalaya/config.toml` (if it exists)
+3. `$XDG_CONFIG_HOME/tmail/config.toml`
+4. `~/.config/tmail/config.toml`
+5. `~/Library/Application Support/tmail/config.toml` (macOS) or
+   `%APPDATA%/tmail/config.toml` (Windows)
 
-If none exist, Tmail runs with defaults and lets himalaya pick its own
-default config. **Only the file Tmail actually loads is used — settings in
-any other file are ignored.**
+If none exist, Tmail runs with defaults.
+
+**Himalaya's config** is a set of layers, like Himalaya itself reads:
+
+1. `[tmail].himalaya_config`, when set (a leading `~` is expanded): that
+   single file wins and no layer is used.
+2. Otherwise every existing layer, lowest precedence first, each forwarded
+   to the CLI as its own `-c` (Himalaya 3 deep-merges them):
+   - the platform config directory (macOS `~/Library/Application Support`,
+     Windows `%APPDATA%`, Linux `$XDG_CONFIG_HOME` or `~/.config`) +
+     `/himalaya/config.toml`;
+   - `~/.config/himalaya/config.toml` (when distinct);
+   - `~/.himalayarc`.
+
+   Accounts, aliases, and signature fallbacks are resolved from the merged
+   layers, exactly as the CLI sees them.
+
+If none exist, the account wizard starts on first run and writes the
+account to the first well-known Himalaya location (the platform config
+directory). Startup fails with a
+pointer at `tmail --migrate` when the Himalaya file still holds a
+`[tmail]` table.
 
 ## All `[tmail]` options
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `[tmail].account` | string | none | Name of the `[accounts.<name>]` table Tmail drives (forwarded to himalaya as `-a`). When absent, Tmail uses the account himalaya itself would pick: the one with `default = true`, else the sole account. **If set, the name must match an existing `[accounts.<name>]` table or startup fails.** With several accounts, `Ctrl+G` switches at runtime (see [Features](features.md#account-switching)). |
+| `[tmail].account` | string | none | Name of the `[accounts.<name>]` table Tmail drives (forwarded to himalaya as `-a`). When absent, Tmail uses the account himalaya itself would pick: the one with `default = true`, else the sole account. **If set, the name must match an existing `[accounts.<name>]` table in the Himalaya config or startup fails.** With several accounts, `Ctrl+G` switches at runtime (see [Features](features.md#account-switching)). |
+| `[tmail].himalaya_config` | string | none | Path to the Himalaya config, when it is not in a well-known location. `~`-forms are expanded by Tmail. `--migrate` writes it when the migrated file was elsewhere. |
 | `[tmail].mouse` | bool | `false` | **Mouse support (off by default).** When `true`, Tmail enables terminal mouse capture and you can click mailboxes, message rows, the search field and account line, the Compose button, links and attachment chips in the reader, composer controls, and modal buttons, and scroll with the wheel. See [Mouse](features.md#mouse) for exact behavior. Capture changes what terminal text selection does, so it is opt-in. |
 | `[tmail].view_mode` | string | `"compact"` | Message-list density. `"compact"` (default) draws one line per message; `"comfortable"` splits consecutive messages with a faint horizontal separator, so each message takes two lines — fewer messages fit on screen, with more negative space between rows. |
 | `[tmail].status_timeout` | integer | `0` | Seconds a status message stays up in the bottom-right corner before it fades into the background (over the last 0.3 s) and clears. `0` keeps a message until the next one replaces it. |
@@ -41,7 +74,9 @@ any other file are ignored.**
 | `[tmail.cache].max_messages` | integer | `50` | How many viewed messages to keep in Tmail's on-disk cache (ticket haeb) so previously opened mail renders instantly. Least-recently-used entries are evicted first; `0` disables message caching. |
 | `[tmail.cache].max_bytes` | integer | `10485760` | Total size cap in bytes for the viewed-message cache (default 10 MiB, ticket haeb). Messages larger than the whole budget are never cached. |
 
-Config example is available in `config.example.toml`.
+Config examples: [`config.example.toml`](config.example.toml) for Tmail
+and [`himalaya.example.toml`](himalaya.example.toml) for the Himalaya
+account block.
 
 ## Theming
 
@@ -95,7 +130,7 @@ palette you started with.
 
 Unspecified tokens keep the dark reference values; a theme reusing a
 built-in name (`default`, `light`, `nord`) replaces that built-in in the
-dialog. Switching is session-only — the shared config file is never
+dialog. Switching is session-only — the config file is never
 rewritten.
 
 ## Startup validation

@@ -1,36 +1,24 @@
-# Tmail v1 configuration (Phase 0 reference shape)
+# Tmail 1.0 configuration
 #
-# Tmail and Himalaya share ONE file: this is the same config the Himalaya CLI
-# reads (verified: himalaya 2.1.0 tolerates unknown root tables like [tmail]).
-# Himalaya account/credential blocks stay untouched and keep their format:
+# Tmail keeps its own settings here; Himalaya accounts and credentials live
+# in the Himalaya config (`~/.config/himalaya/config.toml` by default, see
+# `himalaya.example.toml`). Himalaya 3 refuses unknown keys, so the two are
+# deliberately separate files. A legacy shared file is migrated with:
+#
+#     tmail --migrate [path/to/old-himalaya-config.toml]
+#
+# The account blocks stay untouched and keep the Himalaya format:
 # https://github.com/pimalaya/himalaya/blob/master/config.sample.toml
-
-# ── Himalaya accounts (example below is the disposable Maildir probe) ──────
-[accounts.probe]
-email = "probe@tmail.local"
-display-name = "Tmail Probe"
-# Signature seeded into new, reply, and forward drafts. Tmail places it
-# after your text and before any quoted/forwarded source, introduced by
-# the RFC 3676 §4.3 delimiter line (see signature-delim below). The root
-# `signature` / `signature-delim` keys are the fallback when the account
-# sets neither.
-#signature = "Best,\nTmail"
-#signature-delim = "-- \n"
-
-[accounts.probe.maildir]
-root = "~/tmp/tmail-probe-maildir"
-
-[accounts.probe.mailbox.alias]
-inbox = "INBOX"
-sent = "Sent"
-drafts = "Drafts"
-trash = "Archive"
-archive = "Archive"
 
 # ── Tmail-owned settings ────────────────────────────────────────────────────
 [tmail]
-# Name of the account (root table in this file) Tmail drives.
+# Name of the account (the `[accounts.<name>]` table in the Himalaya
+# config) Tmail drives. Omit it to use the account Himalaya marks
+# `default = true`.
 account = "probe"
+# Where the Himalaya config lives, when it is not in a well-known location.
+# A leading `~` is expanded by Tmail, never by a shell.
+# himalaya_config = "~/mail/himalaya.toml"
 # Basic mouse support (click mailbox/rows, wheel scroll).
 mouse = true
 # Message-list density: "compact" (one line per message, default) or

@@ -18,6 +18,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use super::dto;
+
 /// Raw result of one child process run.
 #[derive(Debug)]
 pub(crate) struct ChildOutput {
@@ -51,12 +53,12 @@ const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// finding: the 30 s budget bounds time, not bytes).
 ///
 /// `stdout` comfortably covers the largest legitimate dumps: a full
-/// `message read` JSON with parts carrying binaries is the outlier — a
-/// message respecting the outgoing draft-attachment budget (25 MiB)
-/// serialized as JSON number arrays stays well under half this. Anything
-/// beyond is reported by typed error instead of buffered. `stderr`
-/// carries diagnostics only (`error_detail`), so a meager megabyte is
-/// already far more than an error line needs.
+/// `message read` JSON carries the decoded text and HTML bodies (Himalaya
+/// 3 no longer serializes attachment bytes into the view), so even a
+/// message respecting the outgoing draft-attachment budget (25 MiB) stays
+/// well under this. Anything beyond is reported by typed error instead of
+/// buffered. `stderr` carries diagnostics only (`error_detail`), so a
+/// meager megabyte is already far more than an error line needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OutputPipeCaps {
     stdout: usize,
@@ -431,6 +433,62 @@ pub(crate) fn decode<T: DeserializeOwned>(output: ChildOutput) -> BackendResult<
     })
 }
 
+/// A decoded payload beside the per-item failures a partial outcome
+/// reports (Himalaya 3: exit 3 with an `errors` array).
+#[derive(Debug)]
+pub(crate) struct Partial<T> {
+    pub value: T,
+    pub errors: Vec<dto::ItemErrorDto>,
+}
+
+/// Decode a listing or write that may have completed in part: exit 0 and
+/// exit 3 both carry the payload, and exit 3 names the items left out.
+/// Anything else is a failure. An exit 3 with no `errors` is a refusal
+/// (no item was served), reported as the command error.
+pub(crate) fn decode_partial<T: DeserializeOwned>(
+    output: ChildOutput,
+) -> BackendResult<Partial<T>> {
+    if !matches!(output.code, Some(0 | 3)) {
+        return Err(command_error(&output));
+    }
+    let mut payload: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        BackendError::InvalidOutput(format!(
+            "invalid JSON ({}): {:?}",
+            err,
+            snippet(&output.stdout)
+        ))
+    })?;
+    let mut errors: Vec<dto::ItemErrorDto> = payload
+        .get_mut("errors")
+        .map(|errors| serde_json::from_value(std::mem::take(errors)).unwrap_or_default())
+        .unwrap_or_default();
+    if output.code == Some(3) && errors.is_empty() {
+        return Err(command_error(&output));
+    }
+    errors.shrink_to_fit();
+    let value = serde_json::from_value(payload).map_err(|err| {
+        BackendError::InvalidOutput(format!(
+            "invalid JSON ({}): {:?}",
+            err,
+            snippet(&output.stdout)
+        ))
+    })?;
+    Ok(Partial { value, errors })
+}
+
+/// [`decode_partial`] on the blocking pool (the same reasoning as
+/// [`decode_on_pool`]).
+pub(crate) async fn decode_partial_on_pool<T: DeserializeOwned + Send + 'static>(
+    output: ChildOutput,
+) -> BackendResult<Partial<T>> {
+    match tokio::task::spawn_blocking(move || decode_partial(output)).await {
+        Ok(result) => result,
+        Err(join) => Err(BackendError::Io(std::io::Error::other(format!(
+            "decode task failed: {join}"
+        )))),
+    }
+}
+
 /// Exit-status check for child runs whose output carries no decodable
 /// payload (review finding 2): the draft-deletion phases only need "the
 /// child did the job or it did not" — and [`run`] reports `Ok` for any
@@ -458,42 +516,113 @@ pub(crate) async fn decode_on_pool<T: DeserializeOwned + Send + 'static>(
 }
 
 /// Build the error for a non-zero exit. Prefers the JSON error object on
-/// stdout (ADR 0001 finding 1), then stderr, then a generic note.
+/// stdout (ADR 0001 finding 1), then stderr, then a generic note; carries
+/// Himalaya 3's stable `code` when the failure has one.
 fn command_error(output: &ChildOutput) -> BackendError {
     BackendError::Command {
         program: output.program.clone(),
         code: output.code,
+        error_code: error_code_from_stdout_json(&output.stdout),
         detail: error_detail(output),
     }
 }
 
-/// Human-facing diagnostic for a failed child run: the JSON error object on
-/// stdout when present, else stderr, else a generic note. Shared with send
-/// classification (Phase 7.2), which needs the detail without the error
-/// wrapper.
+/// Human-facing diagnostic for a failed child run: the JSON failure on
+/// stdout when present (the v3 `error` object, a `refusals` list, or a
+/// partial outcome's `errors`), else stderr, else a generic note. Shared
+/// with send classification (Phase 7.2), which needs the detail without
+/// the error wrapper.
 pub(crate) fn error_detail(output: &ChildOutput) -> String {
     detail_from_stdout_json(&output.stdout)
         .or_else(|| nonempty_lossy(&output.stderr))
         .unwrap_or_else(|| "no diagnostic output".to_string())
 }
 
-/// Extract `{"error": …, "sources": […]}` text from stdout, if present.
+/// Extract the actionable text from a JSON failure payload. The stable
+/// `code` leads the `error` prose, because the modal must show both.
 fn detail_from_stdout_json(stdout: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
-    let mut detail = value
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)?;
-    if let Some(sources) = value.get("sources").and_then(serde_json::Value::as_array) {
-        let sources: Vec<&str> = sources
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect();
-        if !sources.is_empty() {
-            detail.push_str(&format!(" ({})", sources.join("; ")));
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        let mut detail = match value.get("code").and_then(serde_json::Value::as_str) {
+            Some(code) => format!("{code}: {error}"),
+            None => error.to_owned(),
+        };
+        if let Some(sources) = value.get("sources").and_then(serde_json::Value::as_array) {
+            let sources: Vec<&str> = sources
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            if !sources.is_empty() {
+                detail.push_str(&format!(" ({})", sources.join("; ")));
+            }
+        }
+        return Some(detail);
+    }
+    for key in ["refusals", "errors"] {
+        let Some(items) = value.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let lines: Vec<String> = items.iter().map(failure_line).collect();
+        if !lines.is_empty() {
+            return Some(lines.join("; "));
         }
     }
-    Some(detail)
+    None
+}
+
+/// One line of a `refusals` or `errors` entry: the code, then the prose
+/// or the server text, prefixed by the item id when it has one.
+fn failure_line(value: &serde_json::Value) -> String {
+    let id = value.get("id").and_then(serde_json::Value::as_str);
+    let code = value.get("code").and_then(serde_json::Value::as_str);
+    let status = value
+        .get("status")
+        .and_then(|status| status.as_u64().or_else(|| status.as_str()?.parse().ok()));
+    let message = value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("reason").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("text").and_then(serde_json::Value::as_str))
+        .unwrap_or("failed");
+    let mut line = String::new();
+    if let Some(id) = id {
+        line.push_str(id);
+        line.push_str(": ");
+    }
+    if let Some(code) = code {
+        line.push_str(code);
+        line.push_str(": ");
+    } else if let Some(status) = status {
+        line.push_str(&format!("{status}: "));
+    }
+    line.push_str(message);
+    line
+}
+
+/// Himalaya 3's stable code for a failure, from the top-level object, a
+/// refusal, or a partial outcome's first item.
+pub(crate) fn error_code_from_stdout_json(stdout: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    if let Some(code) = value.get("code").and_then(serde_json::Value::as_str) {
+        return Some(code.to_owned());
+    }
+    for key in ["refusals", "errors"] {
+        if let Some(code) = value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    item.get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+            })
+        {
+            return Some(code);
+        }
+    }
+    None
 }
 
 fn nonempty_lossy(bytes: &[u8]) -> Option<String> {
@@ -757,5 +886,108 @@ mod timeout_tests {
             }
             other => panic!("unexpected error {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    fn output(code: i32, stdout: &str) -> ChildOutput {
+        ChildOutput {
+            program: String::from("himalaya"),
+            code: Some(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_partial_listing_decodes_its_items_and_errors() {
+        let partial = decode_partial::<serde_json::Value>(output(
+            3,
+            r#"{"envelopes":[{"id":"a"}],
+                "errors":[{"id":"b","code":"message-unreadable","error":"No header"}]}"#,
+        ))
+        .expect("exit 3 with errors is still a payload");
+        assert_eq!(partial.value["envelopes"][0]["id"], "a");
+        assert_eq!(partial.errors.len(), 1);
+        assert_eq!(
+            partial.errors[0].code.as_deref(),
+            Some("message-unreadable")
+        );
+        assert_eq!(
+            partial.errors[0].summary(),
+            "b: message-unreadable: No header"
+        );
+    }
+
+    #[test]
+    fn an_exit_three_without_item_errors_is_a_refusal() {
+        let err = decode_partial::<serde_json::Value>(output(
+            3,
+            r#"{"code":"mailbox-not-found","error":"No such mailbox"}"#,
+        ))
+        .unwrap_err();
+        match err {
+            BackendError::Command {
+                error_code, detail, ..
+            } => {
+                assert_eq!(error_code.as_deref(), Some("mailbox-not-found"));
+                assert_eq!(detail, "mailbox-not-found: No such mailbox");
+            }
+            other => panic!("expected a command error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_exit_two_is_a_command_error_with_its_code() {
+        let err = decode_partial::<serde_json::Value>(output(
+            2,
+            r#"{"code":"usage-invalid","error":"unexpected argument"}"#,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BackendError::Command {
+                code: Some(2),
+                error_code: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn refusals_and_item_errors_render_readable_details() {
+        let refusals = error_detail(&output(
+            3,
+            r#"{"refusals":[{"status":550,"code":"recipient-refused","message":"No such user"}]}"#,
+        ));
+        assert_eq!(refusals, "recipient-refused: No such user");
+
+        let items = error_detail(&output(
+            3,
+            r#"{"errors":[{"id":"7","code":"message-not-found","error":"Gone"},
+                           {"id":null,"error":"No code"}]}"#,
+        ));
+        assert_eq!(items, "7: message-not-found: Gone; No code");
+
+        let coded = error_detail(&output(
+            1,
+            r#"{"code":"search-invalid","error":"Query refused","sources":["pimdir"]}"#,
+        ));
+        assert_eq!(coded, "search-invalid: Query refused (pimdir)");
+    }
+
+    #[test]
+    fn a_failure_without_a_code_keeps_a_null_code() {
+        assert_eq!(
+            error_code_from_stdout_json(br#"{"errors":[{"id":"1","error":"plain"}]}"#),
+            None
+        );
+        assert_eq!(
+            error_code_from_stdout_json(br#"{"error":"plain","code":null}"#),
+            None
+        );
     }
 }
