@@ -1,5 +1,7 @@
 # Tmail
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/tmail/)
+
 A Gmail-inspired, keyboard-first terminal email client built in Rust with
 Ratatui, backed by the [Himalaya CLI](https://pimalaya.org) for all mail
 protocols, accounts, and credentials.
